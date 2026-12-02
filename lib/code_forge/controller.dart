@@ -117,6 +117,15 @@ class CodeForgeController implements DeltaTextInputClient {
   /// 宿主注入的额外候选（各语言关键字/标准库符号），与文档词一起参与补全。
   List<String> extraSuggestions = const [];
 
+  /// 宿主给每个候选词配的短说明（如「keyword」「内置函数」）。
+  ///
+  /// 内核不知道某个词是关键字还是库函数，只有宿主知道。没有条目的候选
+  /// 就不显示说明。
+  Map<String, String> suggestionDetails = const {};
+
+  /// 回车时是否延续当前行的缩进（默认开）。
+  bool autoIndent = true;
+
   /// 宿主注入的「上下文感知」候选：每次补全按需回调，能拿到光标所在行/前缀。
   LocalSuggestionsProvider? contextSuggestionProvider;
 
@@ -5322,6 +5331,14 @@ static bool _camelMatch(String label, String prefix) {
     return true;
   }
 
+  static bool _isCamelBoundary(String label, int i) {
+    if (i <= 0) return true;
+    final c = label.codeUnitAt(i);
+    if (c >= 0x41 && c <= 0x5A) return true;
+    final prev = label[i - 1];
+    return prev == '_' || prev == '.' || prev == '-';
+  }
+
   int _scoreMatch(String label, String prefix) {
     if (prefix.isEmpty) return 0;
 
@@ -5645,7 +5662,7 @@ static bool _camelMatch(String label, String prefix) {
     if (actualInsertedText.contains('\n')) {
       final isSingleNewline = actualInsertedText == '\n';
 
-      if (isSingleNewline) {
+      if (isSingleNewline && autoIndent) {
         final currentText = text;
         final textBeforeCursor = currentText.substring(0, offset);
         final textAfterCursor = currentText.substring(offset);

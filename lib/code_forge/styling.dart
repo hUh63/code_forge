@@ -579,10 +579,18 @@ class SearchHighlight {
   /// Whether this highlight represents the currently selected match
   final bool isCurrentMatch;
 
+  /// Optional per-highlight fill color.
+  ///
+  /// Lets the host paint several groups of highlights in different colors
+  /// (e.g. bracket pairs by nesting depth) without a separate channel per
+  /// color. When null the default active/normal colors are used.
+  final Color? color;
+
   const SearchHighlight({
     required this.start,
     required this.end,
     this.isCurrentMatch = false,
+    this.color,
   });
 }
 
