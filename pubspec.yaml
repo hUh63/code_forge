@@ -1,11 +1,18 @@
 name: code_forge
-description: "A sophisticated code editor package for flutter backed by rust backend."
-version: 10.14.3
+description: "A powerful text editor widget, capable of handling 1M+ lines of text smoothly."
+version: 11.7.1
 homepage: https://github.com/heckmon/code_forge
+repository: https://github.com/heckmon/code_forge
 
+topics:
+  - code-editor
+  - text-editor
+  - syntax-highlighting
+  - lsp
+  - ai-completion
+  
 environment:
-  sdk: ^3.13.2
-  flutter: ">=1.17.0"
+  sdk: '>=3.13.2 <4.0.0'
 
 dependencies:
   flutter:
@@ -15,28 +22,15 @@ dependencies:
   web_socket_channel: ^3.0.3
   flutter_colorpicker: ^1.1.0
   vector_math: ^2.2.0
-  flutter_rust_bridge: ^2.13.0
+  http: ^1.6.0
+  universal_io: ^2.3.1
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0
-  integration_test:
-    sdk: flutter
 
-flutter:
-  plugin:
-    platforms:
-      android:
-        ffiPlugin: true
-      ios:
-        ffiPlugin: true
-      linux:
-        ffiPlugin: true
-      macos:
-        ffiPlugin: true
-      windows:
-        ffiPlugin: true
+flutter:    
   fonts:
     - family: Method
       fonts:

@@ -1,12 +1,12 @@
 import 'dart:async';
-import 'dart:io';
 
+import 'package:universal_io/io.dart';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../code_forge.dart';
-import '../src/rust/api/editor.dart';
-import 'rope.dart';
 
 /// Controller for the [CodeForge] code editor widget.
 ///
@@ -40,12 +40,13 @@ class CodeForgeController implements DeltaTextInputClient {
   static const _imeProjectionLineRadius = 2, _imeProjectionMaxChars = 4096;
   static const Duration _lspTypingDebounce = Duration(milliseconds: 300);
   static const Duration _lspDocumentSyncDebounce = Duration(milliseconds: 200);
-  final _isMobile = Platform.isAndroid || Platform.isIOS;
+  final _isMobile =
+      defaultTargetPlatform == TargetPlatform.android ||
+      defaultTargetPlatform == TargetPlatform.iOS;
   final List<VoidCallback> _listeners = [];
   final List<LineDecoration> _lineDecorations = [];
   final List<GutterDecoration> _gutterDecorations = [];
   final List<({int line, int character})> _multiCursors = [];
-
   /// 多选区：每项是绝对偏移区间 `(start, end)`，要求 `end > start`。
   ///
   /// 与 [_multiCursors]（只有插入点）的区别是「要替换掉这一段」——
@@ -58,13 +59,20 @@ class CodeForgeController implements DeltaTextInputClient {
   void Function(int line)? _scrollToLineCallback;
   Timer? _flushTimer, _codeActionTimer, _syncTimer;
   Timer? _documentColorTimer, _foldRangesTimer, _documentHighlightTimer;
-  Timer? _cclsRefreshTimer, _debounceTimer;
+  Timer? _cclsRefreshTimer, _debounceTimer, _diagnosticsTimer;
   Timer? _lspTypingTimer, _lspDocumentSyncTimer;
   String? _cachedText, _bufferLineText, _openedFile, _pendingLspFullText;
   String? _lastTypedCharacter;
   String _imeProjectionText = '', _previousValue = "";
   TextSelection? _lastSentSelection;
   TextSelection _prevSelection = const TextSelection.collapsed(offset: 0);
+
+  /// 上一次补全用的前缀（接受候选时要按它算替换范围）。
+  String _suggestionPrefix = '';
+
+  /// 用户接受了一条补全候选（accepted = 插入的文本，prefix = 本轮补全用的前缀）。
+  /// 宿主可据此累计使用频次，做「越用越准」的排序。
+  void Function(String accepted, String prefix)? onSuggestionAccepted;
   TextSelection _imeProjectionSelection = const TextSelection.collapsed(
     offset: 0,
   );
@@ -73,18 +81,16 @@ class CodeForgeController implements DeltaTextInputClient {
   bool _suppressImeSync = false;
   CompoundOperationHandle? _imeCompositionUndoGroup;
   ImeComposition? _imeComposition;
-  String _imeMirrorText = '';
   TextSelection _imeMirrorSelection = const TextSelection.collapsed(offset: 0);
   TextRange _imeMirrorComposing = TextRange.empty;
   String _imeWindowCommitted = '';
   int _imeWindowStart = 0;
   bool imeCompositionChanged = false;
   TextSelection? _pendingSelectionReplacement;
-  int _imeMirrorDeleteStart = -1;
-  int _imeMirrorDeleteLen = 0;
-  String _imeMirrorDeletedText = '';
-  String _rawTypedComposingText = '';
-  String _lastComposingText = '';
+  int _imeMirrorDeleteStart = -1, _imeMirrorDeleteLen = 0;
+  String _imeMirrorDeletedText = '', _rawTypedComposingText = '';
+  String _lastComposingText = '', _imeMirrorText = '';
+  String? fileUri, fileUrl;
   bool _bufferDirty = false, bufferNeedsRepaint = false, selectionOnly = false;
   bool _imeProjectionDirty = true, _imeSelectionNeedsResync = false;
   bool deleteFoldRangeOnDeletingFirstLine = false;
@@ -95,42 +101,11 @@ class CodeForgeController implements DeltaTextInputClient {
   bool _inlayHintsVisible = false, documentHighlightsChanged = false;
   int _imeProjectionStartOffset = 0, _completionRequestId = 0;
   int _cachedTextVersion = -1, _currentVersion = 0, _semanticTokensVersion = 0;
+  int _diagnosticsVersion = -1;
   int _bufferLineRopeStart = 0, _bufferLineOriginalLength = 0;
   int? dirtyLine, _bufferLineIndex;
   List<String>? _cachedBufferLines;
   List<dynamic> _suggestions = [];
-
-  /// 宿主注入的额外候选（如语言关键字），与文档词一起参与本地补全。
-  /// 仅在 [enableLocalSuggestions] 为 true 时生效。
-  List<String> extraSuggestions = const [];
-
-  /// Optional short caption per suggestion label (e.g. "keyword", "built-in").
-  ///
-  /// The kernel has no idea whether a word is a language keyword or a library
-  /// function - only the host knows. Labels without an entry render without a
-  /// caption, which is exactly what we want for words picked up from the
-  /// document itself.
-  Map<String, String> suggestionDetails = const {};
-
-  /// 宿主注入的「上下文感知」候选回调。
-  ///
-  /// 与 [extraSuggestions] 的区别是它**每次补齐候选前按需回调**，因此能拿到光标
-  /// 上下文（光标行前缀、正在输入的词…）；返回的候选会**优先**排在普通候选之前，
-  /// 并按返回的先后顺序排列。回调抛异常时会被忽略，不影响补全本身。
-  LocalSuggestionsProvider? contextSuggestionProvider;
-
-  /// 宿主回调：用户从补全弹窗里选中了一条候选。
-  ///
-  /// [accepted] 是被接受的文本，[prefix] 是接受那一刻正在输入的词
-  /// （「无输入联想」时为空串）。宿主可以据此在本地做候选排序学习——
-  /// 哪些词是这个人真的会用的，下次就往前排。
-  void Function(String accepted, String prefix)? onSuggestionAccepted;
-
-  /// 本轮补全所用的前缀（无输入联想时为空串），供 [onSuggestionAccepted] 回传。
-  String _suggestionPrefix = '';
-
-  /// 记录本轮上下文候选的优先级（值越小越靠前）。仅在单轮补全内有效。
-  final Map<String, int> _contextualRank = <String, int>{};
   List<InlayHint> _inlayHints = [];
   List<DocumentColor> _documentColors = [];
   List<DocumentHighlight> _documentHighlights = [];
@@ -138,10 +113,19 @@ class CodeForgeController implements DeltaTextInputClient {
   VoidCallback? _foldAllCallback, _unfoldAllCallback;
   StreamSubscription? _lspResponsesSubscription;
   Set<String> _wordCache = {};
+
+  /// 宿主注入的额外候选（各语言关键字/标准库符号），与文档词一起参与补全。
+  List<String> extraSuggestions = const [];
+
+  /// 宿主注入的「上下文感知」候选：每次补全按需回调，能拿到光标所在行/前缀。
+  LocalSuggestionsProvider? contextSuggestionProvider;
+
+  /// 上下文候选的原始顺序（排序时优先，且保持宿主给出的先后）。
+  final Map<String, int> _contextualRank = <String, int>{};
   GhostText? _ghostText;
   Map<int, FoldRange>? _lspFoldRanges;
 
-  /// See [customFoldRanges].
+  /// 宿主注入的折叠范围（`#region` 这类标记）。
   Map<int, FoldRange>? _customFoldRanges;
   String? _activeCompletionKey;
   ({String filePath, String prefix, int line, int character})?
@@ -157,13 +141,23 @@ class CodeForgeController implements DeltaTextInputClient {
           if (!lspConfig!.isInitialized) {
             await lspConfig!.initialize();
           }
-          if (openedFile != null) {
+
+          String? filePath = openedFile;
+          if (filePath == null) {
+            for (int i = 0; i < 20 && openedFile == null; i++) {
+              await Future.delayed(const Duration(milliseconds: 100));
+            }
+            filePath = openedFile;
+          }
+
+          if (filePath != null) {
             await _openDocumentInLsp();
           }
         } catch (e) {
           debugPrint('Error initializing LSP: $e');
         } finally {
           _listeners.add(_highlightListener);
+          _listeners.add(_diagnosticsListener);
         }
       })();
 
@@ -185,72 +179,13 @@ class CodeForgeController implements DeltaTextInputClient {
             ]);
           }
 
+          if (data['method'] == 'client/registerCapability') {
+            await lspConfig!.sendResponse(data['id'], []);
+          }
+
           if (data['method'] == 'textDocument/publishDiagnostics') {
-            final List<dynamic> rawDiagnostics =
-                data['params']?['diagnostics'] ?? [];
-            if (rawDiagnostics.isNotEmpty) {
-              final List<LspErrors> errors = [];
-              for (final item in rawDiagnostics) {
-                if (item is! Map<String, dynamic>) continue;
-                int severity = item['severity'] ?? 0;
-                if (severity == 1 && lspConfig!.disableError) {
-                  severity = 0;
-                }
-                if (severity == 2 && lspConfig!.disableWarning) {
-                  severity = 0;
-                }
-                if (severity > 0) {
-                  errors.add(
-                    LspErrors(
-                      severity: severity,
-                      range: item['range'],
-                      message: item['message'] ?? '',
-                    ),
-                  );
-                }
-              }
-              if (!_isDisposed) diagnosticsNotifier.value = errors;
-
-              _codeActionTimer?.cancel();
-              _codeActionTimer = Timer(
-                const Duration(milliseconds: 250),
-                () async {
-                  if (errors.isEmpty) {
-                    if (!_isDisposed) codeActionsNotifier.value = null;
-                    return;
-                  }
-                  int minStartLine = errors
-                      .map((d) => d.range['start']?['line'] as int? ?? 0)
-                      .reduce((a, b) => a < b ? a : b);
-                  int minStartChar = errors
-                      .map((d) => d.range['start']?['character'] as int? ?? 0)
-                      .reduce((a, b) => a < b ? a : b);
-                  int maxEndLine = errors
-                      .map((d) => d.range['end']?['line'] as int? ?? 0)
-                      .reduce((a, b) => a > b ? a : b);
-                  int maxEndChar = errors
-                      .map((d) => d.range['end']?['character'] as int? ?? 0)
-                      .reduce((a, b) => a > b ? a : b);
-
-                  try {
-                    final actions = await lspConfig!.getCodeActions(
-                      filePath: openedFile!,
-                      startLine: minStartLine,
-                      startCharacter: minStartChar,
-                      endLine: maxEndLine,
-                      endCharacter: maxEndChar,
-                      diagnostics: rawDiagnostics.cast<Map<String, dynamic>>(),
-                    );
-                    if (!_isDisposed) codeActionsNotifier.value = actions;
-                  } catch (e) {
-                    debugPrint('Error fetching code actions: $e');
-                  }
-                },
-              );
-            } else {
-              if (!_isDisposed) diagnosticsNotifier.value = [];
-              if (!_isDisposed) codeActionsNotifier.value = null;
-            }
+            final List rawDiagnostics = data['params']?['diagnostics'] ?? [];
+            _handleLSPDiagnostics(rawDiagnostics);
           }
 
           if (data['method'] == r'$ccls/publishSemanticHighlight') {
@@ -309,7 +244,12 @@ class CodeForgeController implements DeltaTextInputClient {
       if (previousFile != null && previousFile != openedFile) {
         await lspConfig!.closeDocument(previousFile);
       }
-      await lspConfig!.openDocument(openedFile!);
+
+      await lspConfig!.openDocument(
+        openedFile!,
+        initialContent: fileUrl != null ? text : null,
+      );
+
       _lspReady = true;
       _cclsForcedRefreshAttempted = false;
 
@@ -324,6 +264,90 @@ class CodeForgeController implements DeltaTextInputClient {
     } catch (e) {
       debugPrint('Error opening LSP document: $e');
     }
+  }
+
+  void _handleLSPDiagnostics(List<dynamic> rawDiagnostics) {
+    if (rawDiagnostics.isNotEmpty) {
+      final List<LspErrors> errors = [];
+      for (final item in rawDiagnostics) {
+        if (item is! Map<String, dynamic>) continue;
+        int severity = item['severity'] ?? 0;
+        if (severity == 1 && lspConfig!.disableError) {
+          severity = 0;
+        }
+        if (severity == 2 && lspConfig!.disableWarning) {
+          severity = 0;
+        }
+        if (severity > 0) {
+          errors.add(
+            LspErrors(
+              severity: severity,
+              range: item['range'],
+              message: item['message'] ?? '',
+            ),
+          );
+        }
+      }
+      if (!_isDisposed) diagnosticsNotifier.value = errors;
+
+      _codeActionTimer?.cancel();
+      _codeActionTimer = Timer(const Duration(milliseconds: 250), () async {
+        if (errors.isEmpty) {
+          if (!_isDisposed) codeActionsNotifier.value = null;
+          return;
+        }
+        int minStartLine = errors
+            .map((d) => d.range['start']?['line'] as int? ?? 0)
+            .reduce((a, b) => a < b ? a : b);
+        int minStartChar = errors
+            .map((d) => d.range['start']?['character'] as int? ?? 0)
+            .reduce((a, b) => a < b ? a : b);
+        int maxEndLine = errors
+            .map((d) => d.range['end']?['line'] as int? ?? 0)
+            .reduce((a, b) => a > b ? a : b);
+        int maxEndChar = errors
+            .map((d) => d.range['end']?['character'] as int? ?? 0)
+            .reduce((a, b) => a > b ? a : b);
+
+        try {
+          final actions = await lspConfig!.getCodeActions(
+            filePath: openedFile!,
+            startLine: minStartLine,
+            startCharacter: minStartChar,
+            endLine: maxEndLine,
+            endCharacter: maxEndChar,
+            diagnostics: rawDiagnostics.cast<Map<String, dynamic>>(),
+          );
+          if (!_isDisposed) codeActionsNotifier.value = actions;
+        } catch (e) {
+          debugPrint('Error fetching code actions: $e');
+        }
+      });
+    } else {
+      if (!_isDisposed) diagnosticsNotifier.value = [];
+      if (!_isDisposed) codeActionsNotifier.value = null;
+    }
+  }
+
+  Future<void> _diagnosticsListener() async {
+    if (!_lspReady || _isDisposed || openedFile == null) return;
+    if (!lspConfig!.serverSupportsDiagnostics) return;
+    if (_currentVersion == _diagnosticsVersion) return;
+
+    _diagnosticsVersion = _currentVersion;
+    _diagnosticsTimer?.cancel();
+    _diagnosticsTimer = Timer(const Duration(milliseconds: 500), () async {
+      if (!_lspReady || _isDisposed || openedFile == null) return;
+      if (!lspConfig!.serverSupportsDiagnostics) return;
+      if (_currentVersion != _diagnosticsVersion) return;
+
+      final diagnostics = await lspConfig!.getDiagnostics(openedFile!);
+      final List? items = diagnostics['items'];
+
+      if (items != null) {
+        _handleLSPDiagnostics(items);
+      }
+    });
   }
 
   Future<void> _highlightListener() async {
@@ -465,7 +489,6 @@ class CodeForgeController implements DeltaTextInputClient {
     );
     if (_isDisposed || requestId != _completionRequestId) return;
     _suggestions = completions;
-    _contextualRank.clear();
     _sortSuggestions(prefix);
     if (!_isDisposed) suggestionsNotifier.value = _suggestions;
 
@@ -557,12 +580,19 @@ class CodeForgeController implements DeltaTextInputClient {
   /// and semantic highlighting.
   LspConfig? lspConfig;
 
-  /// Open a file using the controller API instead of passing `filePath` parameter to [CodeForge]
-  set openedFile(String? file) {
+  /// Open a file using the controller API instead of passing `filePath` parameter to [CodeForge].<br>
+  set openFile(String? file) {
+    if (file != null && (kIsWeb || kIsWasm)) {
+      throw UnsupportedError(
+        'CodeForgeController.openFile is not supported on web. Use fileUrl or fileUri instead.',
+      );
+    }
     final previousFile = _openedFile;
     _openedFile = file;
     if (openedFile != null) {
-      text = File(_openedFile!).readAsStringSync();
+      if (!(kIsWeb || kIsWasm) && fileUrl == null) {
+        text = File(_openedFile!).readAsStringSync();
+      }
     }
 
     if (previousFile != openedFile &&
@@ -729,27 +759,20 @@ class CodeForgeController implements DeltaTextInputClient {
   /// When true, the render object should not clear its fold cache.
   bool get lspFoldRangesWereAdjusted => _lspFoldRangesAdjustedNotFetched;
 
-  /// Host-supplied fold ranges (e.g. `#region` / `#endregion` markers).
+  /// Returns the index of the currently selected seuggestion if an LSP/normal suggestion is available.
   ///
-  /// Unlike [lspFoldRanges] these are *additive*: the render object returns them
-  /// for a line when present and otherwise falls back to the built-in
-  /// brace/indent/tag algorithm, so ordinary folding keeps working.
+  /// Note: This will only work on mobile devices.
+  /// 宿主注入的自定义折叠范围。
   ///
-  /// The [FoldRange] instances are shared with the editor: the fold state
-  /// ([FoldRange.isFolded]) is toggled in place, so a host that rebuilds the map
-  /// must carry `isFolded` over from the previous instance.
+  /// 编辑器会优先使用这些范围，覆盖时请把 `isFolded` 从旧实例搬过来。
   Map<int, FoldRange>? get customFoldRanges => _customFoldRanges;
 
-  /// Replaces the host-supplied fold ranges; pass null to remove them again.
   void setCustomFoldRanges(Map<int, FoldRange>? ranges) {
     if (identical(_customFoldRanges, ranges)) return;
     _customFoldRanges = ranges;
     notifyListeners();
   }
 
-  /// Returns the index of the currently selected seuggestion if an LSP/normal suggestion is available.
-  ///
-  /// Note: This will only work on mobile devices.
   int? get currentlySelectedSuggestion => selectedSuggestionNotifier.value;
   set currentlySelectedSuggestion(int? value) =>
       selectedSuggestionNotifier.value = value;
@@ -1304,8 +1327,7 @@ class CodeForgeController implements DeltaTextInputClient {
     final suggestions = suggestionsNotifier.value;
     if (suggestions == null || suggestions.isEmpty) return;
 
-    final isMobile = Platform.isAndroid || Platform.isIOS;
-    final safeSelectedIndex = isMobile
+    final safeSelectedIndex = _isMobile
         ? (currentlySelectedSuggestion ?? 0).clamp(0, suggestions.length - 1)
         : selectedIndex.clamp(0, suggestions.length - 1);
     final selected = suggestions[safeSelectedIndex];
@@ -1314,15 +1336,15 @@ class CodeForgeController implements DeltaTextInputClient {
     if (insertText.isNotEmpty) {
       insertAtCurrentCursor(insertText, replaceTypedChar: true);
     }
-
-    suggestionsNotifier.value = null;
-    currentlySelectedSuggestion = 0;
-    // 通知宿主「用户真的用了这条」——宿主可据此在本地累计使用频次。
+    // 通知宿主「用户真的用了这条」——宿主据此在本地累计使用频次。
     try {
       onSuggestionAccepted?.call(insertText, _suggestionPrefix);
     } catch (_) {
       // 宿主回调异常不应影响补全本身。
     }
+
+    suggestionsNotifier.value = null;
+    currentlySelectedSuggestion = 0;
   }
 
   String _extractSuggestionText(dynamic suggestion) {
@@ -1557,13 +1579,8 @@ class CodeForgeController implements DeltaTextInputClient {
   ///
   /// Use this method if you want to provide custom inlay hints
   /// instead of fetching them from the LSP server.
-  ///
-  /// The hints stay visible while the list is non-empty — they are persistent
-  /// annotations, unlike [showInlayHints] which is a temporary read-only peek.
-  /// Passing an empty list hides them again.
   void setInlayHints(List<InlayHint> hints) {
     _inlayHints = hints;
-    _inlayHintsVisible = hints.isNotEmpty;
     inlayHintsChanged = true;
     notifyListeners();
   }
@@ -1910,10 +1927,6 @@ class CodeForgeController implements DeltaTextInputClient {
   /// When true, the user cannot modify the text content.
   bool readOnly = false;
 
-  /// When true (default), pressing Enter keeps the indentation of the
-  /// current line and adds one level after an opening bracket.
-  bool autoIndent = true;
-
   /// Use space instead of the `\t` character for tab key press.
   bool useSpaceAsTab = false;
 
@@ -1949,6 +1962,13 @@ class CodeForgeController implements DeltaTextInputClient {
 
   /// Save the current content, [controller.text] to the opened file.
   void saveFile() {
+    if (kIsWasm || kIsWeb) {
+      throw PlatformException(
+        code: 'unsupported',
+        message: 'This method is not supported on the web.',
+      );
+    }
+
     if (openedFile == null) {
       throw FlutterError(
         "No file found.\nPlease open a file by providing a valid filePath to the CodeForge widget",
@@ -4106,12 +4126,12 @@ class CodeForgeController implements DeltaTextInputClient {
       }
 
       final result = _rope.core.replaceRangeAndUpdateSelection(
-        start: BigInt.from(safeStart),
-        end: BigInt.from(safeEnd),
+        start: safeStart,
+        end: safeEnd,
         replacement: replacement,
         preserveOldCursor: preserveOldCursor,
-        oldBase: BigInt.from(selectionBefore.baseOffset),
-        oldExtent: BigInt.from(selectionBefore.extentOffset),
+        oldBase: selectionBefore.baseOffset,
+        oldExtent: selectionBefore.extentOffset,
       );
       _currentVersion++;
       final newSelection = TextSelection(
@@ -4735,6 +4755,13 @@ class CodeForgeController implements DeltaTextInputClient {
   /// Refetch the current file to delflect text changes
   /// Only works if a valid file is provided via `filePath`.
   void refetchFile() {
+    if (kIsWasm || kIsWeb) {
+      throw PlatformException(
+        code: 'unsupported',
+        message: 'This method is not supported on the web.',
+      );
+    }
+
     if (_openedFile != null) {
       text = File(_openedFile!).readAsStringSync();
     }
@@ -4747,6 +4774,7 @@ class CodeForgeController implements DeltaTextInputClient {
   void dispose() {
     _isDisposed = true;
     _debounceTimer?.cancel();
+    _diagnosticsTimer?.cancel();
     _flushTimer?.cancel();
     _codeActionTimer?.cancel();
     _documentColorTimer?.cancel();
@@ -4765,7 +4793,7 @@ class CodeForgeController implements DeltaTextInputClient {
   /// document afterwards.
   Future<void> applyWorkspaceEdit(dynamic action) async {
     if (openedFile == null) return;
-    final fileUri = Uri.file(openedFile!).toString();
+    final fileUri = lspConfig?.toFileUri(openedFile!) ?? openedFile!;
 
     if (action is Map && action.containsKey('command')) {
       final String command = action['command'];
@@ -5113,11 +5141,7 @@ class CodeForgeController implements DeltaTextInputClient {
     }
   }
 
-  /// 让宿主在「文本没变、只是光标动了」时也能重新弹补全。
-  ///
-  /// 典型场景：补全弹窗弹出后点了别处，再点回原来那行——这时文本没变、键盘没在
-  /// 打字，原来的实现只在「文本变化」时才重建候选，于是弹窗再也不出现了。
-  void requestSuggestions() {
+void requestSuggestions() {
     if (!enableLocalSuggestions) return;
     _debounceTimer?.cancel();
     _debounceTimer = Timer(const Duration(milliseconds: 80), () {
@@ -5125,7 +5149,6 @@ class CodeForgeController implements DeltaTextInputClient {
     });
   }
 
-  /// 重建本地补全候选。[force] 为 true 时忽略「正在输入」判断。
   Future<void> _runLocalSuggestions({bool force = false}) async {
     if (text != _previousValue) {
       _wordCache = await _extractWords();
@@ -5230,6 +5253,13 @@ class CodeForgeController implements DeltaTextInputClient {
     }
   }
 
+String _linePrefixAt(String text, int offset) {
+    final safe = offset.clamp(0, text.length);
+    if (safe == 0) return '';
+    final lineStart = text.lastIndexOf('\n', safe - 1);
+    return text.substring(lineStart < 0 ? 0 : lineStart + 1, safe);
+  }
+
   void _sortSuggestions(String prefix) {
     _suggestions.sort((a, b) {
       final aLabel = a is LspCompletion ? a.label : a.toString();
@@ -5258,12 +5288,7 @@ class CodeForgeController implements DeltaTextInputClient {
     });
   }
 
-  /// VS 的「CamelCase 匹配」：`WLi` 匹配 `WriteLine`、`gSN` 匹配 `getSimpleName`。
-  ///
-  /// 规则：prefix 的每个字符按顺序在 label 里找同字符，但只允许落在「词首」
-  /// （大写字母 / `_` / `.` / `-` 之后 / 开头），或者紧接着上一个命中继续在本段内匹配。
-  /// prefix 不带大写字母时不启用——否则 `abc` 会把一堆不相干的词拉进来。
-  static bool _camelMatch(String label, String prefix) {
+static bool _camelMatch(String label, String prefix) {
     if (prefix.isEmpty || label.length < prefix.length) return false;
     var hasUpper = false;
     for (var i = 0; i < prefix.length; i++) {
@@ -5295,14 +5320,6 @@ class CodeForgeController implements DeltaTextInputClient {
       if (li < label.length && _isCamelBoundary(label, li)) inSegment = false;
     }
     return true;
-  }
-
-  static bool _isCamelBoundary(String label, int i) {
-    if (i <= 0) return true;
-    final c = label.codeUnitAt(i);
-    if (c >= 0x41 && c <= 0x5A) return true;
-    final prev = label[i - 1];
-    return prev == '_' || prev == '.' || prev == '-';
   }
 
   int _scoreMatch(String label, String prefix) {
@@ -5628,7 +5645,7 @@ class CodeForgeController implements DeltaTextInputClient {
     if (actualInsertedText.contains('\n')) {
       final isSingleNewline = actualInsertedText == '\n';
 
-      if (isSingleNewline && autoIndent) {
+      if (isSingleNewline) {
         final currentText = text;
         final textBeforeCursor = currentText.substring(0, offset);
         final textAfterCursor = currentText.substring(offset);
@@ -6107,20 +6124,11 @@ class CodeForgeController implements DeltaTextInputClient {
   Future<Set<String>> _extractWords() async {
     return (await wordsExtract(rope: _rope.core)).toSet();
   }
-
-  /// 取 [offset] 所在行「行首 ~ offset」的文本，供宿主分析光标上下文。
-  String _linePrefixAt(String text, int offset) {
-    final safe = offset.clamp(0, text.length);
-    if (safe == 0) return '';
-    final lineStart = text.lastIndexOf('\n', safe - 1);
-    return text.substring(lineStart < 0 ? 0 : lineStart + 1, safe);
-  }
 }
 
-/// [LocalSuggestionsProvider] 回调的上下文快照。
-///
-/// 由内核在**每次补齐候选前**构造并交给宿主，宿主可据此给出与当前位置强相关的
-/// 候选：例如 JSON 里补对象已有的 key、XML 里补未闭合的标签、缩进内补语句关键字。
+typedef LocalSuggestionsProvider =
+    List<String> Function(LocalSuggestionContext context);
+
 class LocalSuggestionContext {
   /// 整个文档的当前文本。宿主应自行限制扫描范围，避免超大文档卡顿。
   final String documentText;
@@ -6141,7 +6149,3 @@ class LocalSuggestionContext {
     required this.cursorOffset,
   });
 }
-
-/// 宿主提供的「上下文感知候选」回调。
-typedef LocalSuggestionsProvider =
-    List<String> Function(LocalSuggestionContext context);

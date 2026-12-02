@@ -7,7 +7,7 @@
 <h1 align="center">CodeForge</h1>
 
 <p align="center">
-  <strong>A powerful, feature-rich code editor widget with backend written in rust</strong>
+  <strong>A powerful, feature-rich code editor widget.</strong>
 </p>
 
 <p align="center">
@@ -46,16 +46,25 @@
 
 > [!NOTE]
 >
-> code_forge does **not** support Flutter web, as it relies on `dart:io` for core functionality. Use [code_forge_web](https://pub.dev/packages/code_forge_web) for web support.
+> For the web builds, use the `--wasm` flag for better performance.
+> eg:
+>```
+>flutter build web --wasm
+>```
 
-## What's new in 10.14.0:
-  - Merge: [#107](https://github.com/heckmon/code_forge/pull/107)
-  - Merge: [#108](https://github.com/heckmon/code_forge/pull/108)
-
-
-> [!NOTE]
->
-> The debug build is **60%** slower than the profile and release builds because of the frequent FFI calls made by the editor to the rust backend, which is expensive in JIT mode. It doesn't affect the AOT mode used in profile and release. So debug builds can get extremely slow and laggy on large files.
+## What's new in 11.7.0:
+  - FEATURE: Implemented LSP dynamic capability registration in [#115](https://github.com/heckmon/code_forge/pull/115).
+  - FEATURE: Added a flag called `enableDebugLogging` in the  `LspConfig` class to print raw LSP server logs in console for debugging purpose.
+    ```dart
+    final lspConfig = await LspStdioConfig.start(
+      executable: "tsc",
+      args: ['--lsp', '--stdio'],
+      workspacePath: absWorkspacePath,
+      languageId: "javascript",
+      enableDebugLogging: true // <-- Set this true to see lsp server logs.
+    );
+    ```
+  - ENHANCEMENT: Enhanced LSP diagnostics management.
 
 
 ## Why CodeForge?
@@ -66,9 +75,12 @@
 |---------|:---------:|:------:|
 | Syntax Highlighting | 180+ languages<br>[Availabe languages](https://github.com/reqable/re-highlight/tree/main/lib/languages) | ✅ |
 | Code Folding | Smart detection |  Limited |
+| Multi cursor | Spawn without limit <br> (Alt + Click) | ❌ |
 | LSP Integration | Full support | ❌ |
-| AI Completion | Multi-model | ❌ |
-| Semantic Tokens | Real-time | ❌ |
+| Indent guide lines | VScode like guide lines | ❌ |
+| RTL Support | For Arabic like langauges| ❌ |
+| Git diff UI | Show additions and deletions | ❌ |
+| AI Completion | Ghost text support | ❌ |
 | Diagnostics | Inline errors | ❌ |
 | Undo/Redo | Smart grouping | Basic |
 | Full Theming |[Available themes](https://github.com/reqable/re-highlight/tree/main/lib/styles) | Limited |
@@ -78,7 +90,6 @@
 - Uses the rope data structure instead of regular char array to to handle large text.
 - Uses flutter's low level `RenderBox` and `ParagrahBuilder` to render text insted of `TextField` for efficiency.
 - Built in [Language Server Protocol](https://microsoft.github.io/language-server-protocol/) client
-- AI Code completion.
 
 ---
 
@@ -127,28 +138,17 @@ To see working examples of all CodeForge features including AI Code Completion, 
 
 ## Installation
 
-- 1 . Make sure to install [rustup](https://rustup.rs/) and add it to the $PATH.
-
-- 2 . Add CodeForge to your `pubspec.yaml`:
+- 1 . Add CodeForge to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  code_forge: ^10.14.0
+  code_forge: ^11.7.1
 ```
-- 3 . Then run:
+- 2 . Then run:
 
 ```bash
 flutter pub get
 ```
-
-- 4 . Add `await RustLib.init();` in your main function:
-```dart
-void main() async {
-  await RustLib.init(); // Add this line
-  runApp(const MyApp());
-}
-```
-
 
 ---
 
@@ -204,6 +204,48 @@ class _EditorState extends State<Editor> {
 
 ---
 
+### Web builds
+
+CodeForge supports Flutter web builds directly. Web applications cannot access
+local filesystem paths, so use `fileUrl` instead of `filePath` when loading a
+document in the browser:
+
+```dart
+CodeForge(
+  fileUrl: 'https://example.com/files/main.dart',
+  controller: controller,
+)
+```
+
+`fileUrl` is a raw URL whose contents are fetched by the editor. It is
+important to provide it for web builds because `filePath` is not available in
+the browser. If LSP features are enabled, also provide a document URI through
+the LSP configuration (or `fileUri`) so the language server can identify the
+virtual document. A browser cannot start an LSP process through stdio; use
+`LspSocketConfig` with an LSP server exposed over WebSocket:
+
+```dart
+final controller = CodeForgeController(
+  lspConfig: LspSocketConfig(
+    workspacePath: 'file:///workspace',
+    languageId: 'dart',
+    serverUrl: 'ws://localhost:9000',
+  ),
+);
+
+CodeForge(
+  controller: controller,
+  fileUrl: 'https://raw.githubusercontent.com/heckmon/code_forge/main/lib/code_forge/controller.dart',
+)
+```
+
+The WebSocket server can be hosted with
+[`lsp-ws-proxy`](https://github.com/qualified/lsp-ws-proxy), for example:
+
+```bash
+./lsp-ws-proxy --listen 0.0.0.0:9000 -- dart language-server --protocol=lsp
+```
+
 <details>
 
 <summary><h2>LSP Integration</h2></summary>
@@ -225,6 +267,7 @@ The class `LspSocketConfig` is used to connect to an LSP server using WebSocket.
 - `filePath`: A filePath is required by the LSP server to provide completions and diagnostics.
 - `workspacePath`: The workspace path is the current directory or the parent directory which holds the `filePath` file.
 - `languageId`: This is a server specific parameter. eg: `'python'` is the language ID used in basedpyright/pyright language server.
+- `enableDebugLogging`: Disabled by default. Enable to print LSP server output in the console.
 
 You can easily start any language server using websocket using the  [lsp-ws-proxy](https://github.com/qualified/lsp-ws-proxy) package. For example, to start the basedpyright language server, you can use the following command:<br>
 (On Android, you can use [Termux](https://github.com/termux/termux-app))
@@ -269,6 +312,7 @@ This method is easy to start—no terminal setup or extra packages are needed—
 - `filePath`: A filePath is required by the LSP server to provide completions and diagnostics.
 - `workspacePath`: The workspace path is the current directory or parent directory which holds the `filePath` file.
 - `languageId`: This is a server specific parameter. eg: `'python'` is the language ID used in pyright language server.
+- `enableDebugLogging`: Disabled by default. Enable to print LSP server output in the console.
 
 To get the `executable` path, you can use the `which` command in the terminal. For example, to get the path of the `basedpyright-langserver`, you can use the following command:
 
@@ -498,9 +542,12 @@ CodeForge(
 | `selectionStyle` | `CodeSelectionStyle?` | Selection styling |
 | `gutterStyle` | `GutterStyle?` | Gutter styling |
 | `suggestionStyle` | `SuggestionStyle?` | Suggestion popup styling |
+| `lspSuggestionBuilder` | `LspSuggestionBuilder?` | Builds custom content for each LSP completion row, including custom icons |
 | `hoverDetailsStyle` | `HoverDetailsStyle?` | Hover popup styling |
 | `matchHighlightStyle` | `MatchHighlightStyle?` | Highlight the matching words in the controller.findWord() API |
 | `filePath` | `String?` | File path for LSP |
+| `fileUri` | `String?` | Document URI used to identify the file for LSP, including virtual web documents |
+| `fileUrl` | `String?` | Raw URL used to load editor content; use this instead of `filePath` on web |
 | `initialText` | `String?` | Initial editor content |
 | `readOnly` | `bool` | Read-only mode |
 | `lineWrap` | `bool` | Line wrapping |
@@ -669,6 +716,35 @@ SuggestionStyle(
 )
 ```
 
+### LspSuggestionBuilder
+
+Use `lspSuggestionBuilder` to replace the default content of each LSP
+completion row. The builder receives the completion item, its
+`CompletionItemType`, the raw completion payload, and the current selection
+state through `LspCompletion`.
+
+```dart
+CodeForge(
+  lspSuggestionBuilder: (context, suggestion, isSelected) {
+    return Row(
+      children: [
+        Icon(
+          Icons.code,
+          color: isSelected ? Colors.white : Colors.amber,
+        ),
+        const SizedBox(width: 8),
+        Expanded(child: Text(suggestion.label)),
+      ],
+    );
+  },
+)
+```
+
+When the builder is `null`, CodeForge uses its default LSP completion row and
+the built-in type icons loaded from the icon fonts declared in `pubspec.yaml`.
+The editor continues to provide the row's selection, hover, splash, and tap
+behavior around the custom content.
+
 ### HoverDetailsStyle
 ```dart
 HoverDetailsStyle(
@@ -773,7 +849,9 @@ CodeForge supports a variety of keyboard shortcuts for efficient editing:
 
 ## Used by
 
- - [ROXUM IDE](https://github.com/heckmon/roxum-ide) - A minimal and powerful IDE/Code editor for Android.
+ - [Roxum IDE](https://github.com/heckmon/roxum-ide) - A minimal and powerful IDE/Code editor for Android.
+ - [Haha Note](https://github.com/catpuppyapp/HahaNote-Release) - An open source note taking app, supports e2ee sync
+ - [Proxypin](https://github.com/wanghongenpin/proxypin) - An open source traffic capture HTTP(S) with multiplatform support.
 
   ##### *Want to show your app here? Create a discussion in [this](https://github.com/heckmon/code_forge/discussions/categories/used-by) thread with your app details.*
 ---

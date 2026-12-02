@@ -481,3 +481,73 @@ This release establishes **CodeForge** as a powerful, production-ready code edit
 ## 10.14.0
   - Merge: [#107](https://github.com/heckmon/code_forge/pull/107)
   - Merge: [#108](https://github.com/heckmon/code_forge/pull/108)
+
+## 11.0.0
+  - ### Removed Rust
+      - The rust backend including the [ropey](https://crates.io/crates/ropey) and [zed_sum_tree](https://crates.io/crates/zed-sum-tree) has been completely replaced with pure dart ports of each.
+      - The rust ffi calls were very expensive.
+      - The user should have the rust runtime installed in their system inoder to build code_forge
+      - Many macos and ios builds were failing because of the flutter_rust_bridge dependency conflicts.
+  
+  - ### Added web support
+    - Because of the removal of Rust, now the code_forge can easily run on web platforms without the [code_forge_web](https://pub.dev/packages/code_forge_web) package
+
+  - ### Improved performance
+    - Because of the removal of rust, the ffi overhead has been completely removed and performance increased drastically. Lesser build time, smooth on 1M+ lines.
+
+## 11.0.1
+  - Updated readme
+
+## 11.1.0
+  - FIX: [#83](https://github.com/heckmon/code_forge/issues/83)
+  - FEATURE: Added new API `lspSuggestionBuilder` on `CodeForge` class, which let the users to directly modify the LSP suggestion decorations.
+
+## 11.1.1
+  - Added repository field in pubspec.yaml
+
+## 11.2.0
+  - FIX: [#109](https://github.com/heckmon/code_forge/issues/109)
+
+## 11.3.0
+  - FIX: [#110](https://github.com/heckmon/code_forge/issues/110)
+
+## 11.3.1
+  - Updated README
+
+## 11.4.0
+  - ENHANCEMENT: Massive performance improvement.
+
+## 11.5.0
+  - FIX: [#112](https://github.com/heckmon/code_forge/issues/112)
+  - FEATURE: Added VSCode like minimap
+    <p align="left">
+      <img src="https://raw.githubusercontent.com/heckmon/code_forge/refs/heads/main/gifs/minimap.png" alt="Git diff" heihght="400" width="400"/>
+    </p>
+
+## 11.6.0
+  - ENHANCEMENT: Improved minimap scroll calculation.
+  - Minimap enabled by default.
+     <p align="left">
+      <img src="https://raw.githubusercontent.com/heckmon/code_forge/refs/heads/main/gifs/minimap.png" alt="Git diff" heihght="400" width="400"/>
+    </p>
+
+## 11.6.1
+  - FIX: [#113](https://github.com/heckmon/code_forge/issues/113)
+
+## 11.7.0
+  - FEATURE: Implemented LSP dynamic capability registration in [#115](https://github.com/heckmon/code_forge/pull/115).
+  - FEATURE: Added a flag called `enableDebugLogging` in the  `LspConfig` class to print raw LSP server logs in console for debugging purpose.
+    ```dart
+    final lspConfig = await LspStdioConfig.start(
+      executable: "tsc",
+      args: ['--lsp', '--stdio'],
+      workspacePath: absWorkspacePath,
+      languageId: "javascript",
+      enableDebugLogging: true // <-- Set this true to see lsp server logs.
+    );
+    ```
+  - ENHANCEMENT: Enhanced LSP diagnostics management.
+
+## 11.7.1
+  - FIX: [#116](https://github.com/heckmon/code_forge/issues/116)
+  - Typo fix in README

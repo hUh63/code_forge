@@ -272,6 +272,47 @@ class ScrollbarDecoration {
   });
 }
 
+/// Provide this class to the [CodeForge] widget to style the minimap.
+class MinimapStyle {
+  /// Width of the minimap.
+  final double? width;
+
+  /// The background color of the minimap.
+  /// Defaults to `editorForegroundColor.withAlpha(6)`.
+  final Color? backgroundColor;
+
+  /// The color for the position indicator overlay that appears on the
+  /// minimap.
+  /// Defaults to `editorForegroundColor.withAlpha(30)`.
+  final Color? overlayColor;
+
+  /// The hovering color for the position indicator overlay that appears on the
+  /// minimap.
+  /// Defaults to `editorForegroundColor.withAlpha(60)`.
+  final Color? overlayHoverColor;
+
+  /// Border radius of the overlay rectangle.
+  final double? overlayBorderRadius;
+
+  /// Font size of the mirrored text in the minimap.
+  /// Defaults to 2.5.
+  final double fontSize;
+
+  /// Line height of the mirrored text in the minimap.
+  /// Defaults to 3.
+  final double lineHeight;
+
+  const MinimapStyle({
+    this.width,
+    this.backgroundColor,
+    this.overlayColor,
+    this.overlayHoverColor,
+    this.overlayBorderRadius,
+    this.fontSize = 2.5,
+    this.lineHeight = 3,
+  });
+}
+
 /// This class provides styling options for code selection in the code editor.
 class CodeSelectionStyle {
   /// The color of the cursor line, defaults to the highlight theme text color.
@@ -538,19 +579,10 @@ class SearchHighlight {
   /// Whether this highlight represents the currently selected match
   final bool isCurrentMatch;
 
-  /// Optional per-highlight fill color.
-  ///
-  /// The host can use this to paint several groups of highlights in different
-  /// colors (e.g. bracket-pair colorization by nesting depth) without needing
-  /// a separate channel per color. When null the default active/normal colors
-  /// are used.
-  final Color? color;
-
   const SearchHighlight({
     required this.start,
     required this.end,
     this.isCurrentMatch = false,
-    this.color,
   });
 }
 

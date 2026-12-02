@@ -1,6 +1,6 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:math';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -9,20 +9,30 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_colorpicker/flutter_colorpicker.dart';
+import 'package:http/http.dart' as http;
 import 'package:markdown_widget/markdown_widget.dart';
 import 'package:re_highlight/re_highlight.dart';
 import 'package:re_highlight/styles/lightfair.dart';
 import 'package:vector_math/vector_math_64.dart' show Vector3;
 
 import '../code_forge.dart';
-import '../src/rust/api/editor.dart';
+import 'minimap.dart';
 
-const int kSemanticTokenViewportPaddingLines = 1500;
-const int kExactWrappedHeightThreshold = 512;
-const int kWrappedHeightSampleSize = 64;
 const String _wordCharPattern =
     r'[\w\u0600-\u06FF\u08A0-\u08FF\u0590-\u05FF'
     r'\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF]';
+
+/// Builds the content of an LSP completion suggestion row.
+///
+/// The builder receives the completion item and whether it is currently
+/// selected. Return the complete custom row content, including any icons,
+/// labels, and details you want to display. The surrounding editor still
+/// provides selection, hover, splash, and tap behavior.
+typedef LspSuggestionBuilder = Widget Function(
+  BuildContext context,
+  LspCompletion suggestion,
+  bool isSelected,
+);
 
 /// A highly customizable code editor widget for Flutter.
 ///
@@ -51,16 +61,6 @@ const String _wordCharPattern =
 ///   ),
 /// )
 /// ```
-
-/// 不可见字符可视化的开关与配色。
-///
-/// 打开后编辑器会在**不改动文本**的前提下，为这些字符叠加绘制标记：
-/// - [ascii]：空格画中点，制表符 / 其他控制字符画横条加右端竖线；
-/// - [unicode]：零宽字符、方向控制、非常规空白等画竖线。
-///
-/// 之所以用「叠加绘制」而不是「替换字形」：替换会改变文本度量，进而破坏光标
-/// 位置与命中测试；而叠加绘制对**零宽字符**同样有效（零宽字符本身没有宽度，
-/// 但它所在的位置可以画）。
 class InvisibleCharsStyle {
   final bool ascii;
   final bool unicode;
@@ -211,7 +211,7 @@ class CodeForge extends StatefulWidget {
   /// eg:
   ///
   /// ```dart
-  /// // Here the line duplicate shortcut `Ctrl + D` has beeb overriden by `Ctrl + B`.
+  /// // Here the line duplicate shortcut `Ctrl + D` has overriden by `Ctrl + B`.
   /// CodeForge(
   ///   keyboardShotcuts: CodeForgeKeyboardShotcuts(
   ///     duplicate: SingleActivator(LogicalKeyboardKey.keyB, control: true)
@@ -222,6 +222,9 @@ class CodeForge extends StatefulWidget {
   /// **Note: There is no exception handling implemented to prevent the usage of same shortcut keys on multiple operations.
   /// Using the same shortcut on multiple operations may causes undefined behaviour.**
   final CodeForgeKeyboardShortcuts keyboardShotcuts;
+
+  /// Styling options for the minimap.
+  final MinimapStyle? minimapStyle;
 
   /// Styling options for text selection and cursor.
   final CodeSelectionStyle? selectionStyle;
@@ -237,11 +240,18 @@ class CodeForge extends StatefulWidget {
   /// 不可见字符（空格 / 控制字符 / 零宽字符等）可视化。
   final InvisibleCharsStyle invisibleChars;
 
+
   /// Styling options for the gutter (line numbers and fold icons).
   final GutterStyle? gutterStyle;
 
   /// Styling options for the autocomplete suggestion popup.
   final SuggestionStyle? suggestionStyle;
+
+  /// Builds custom content for each LSP completion suggestion.
+  ///
+  /// When null, the default completion row is used, including the built-in
+  /// type icons backed by the icon fonts declared in `pubspec.yaml`.
+  final LspSuggestionBuilder? lspSuggestionBuilder;
 
   /// Styling options for hover documentation popup.
   final HoverDetailsStyle? hoverDetailsStyle;
@@ -253,6 +263,23 @@ class CodeForge extends StatefulWidget {
   ///
   /// Required when using LSP integration to identify the document.
   final String? filePath;
+
+  /// Especially for web.<br><br>
+  /// The file URI for LSP features (e.g., 'file:///workspace/main.dart').
+  ///
+  /// When provided with an LSP-configured controller, automatically initializes
+  /// LSP features including completions, semantic highlighting, and diagnostics.
+  /// For web compatibility, use 'file://' URIs with virtual paths.
+  final String? fileUri;
+
+  /// A raw file URL to load content from (e.g., GitHub raw URL).
+  ///
+  /// When provided, the widget will automatically fetch content from this URL
+  /// and display it in the editor. This is useful for loading remote files.
+  /// Cannot be used together with [initialText].
+  ///
+  /// Use [LspSocketConfig] for Lsp support.
+  final String? fileUrl;
 
   /// Initial text content for the editor.
   ///
@@ -275,6 +302,7 @@ class CodeForge extends StatefulWidget {
   /// Overrides the maximum height of the suggestion popup.
   final double? suggestionMaxHeight;
 
+
   /// Whether to wrap long lines.
   ///
   /// When true, lines wrap at the editor boundary. When false,
@@ -283,6 +311,10 @@ class CodeForge extends StatefulWidget {
 
   /// Whether to automatically focus the editor when mounted.
   final bool autoFocus;
+
+  /// Whether to enable the VSCode like minimap on the editor,
+  /// which mirrors editor operations. <br>
+  final bool enableMinimap;
 
   /// Whether to enable code folding functionality.
   ///
@@ -374,7 +406,9 @@ class CodeForge extends StatefulWidget {
     this.editorTheme,
     this.language,
     this.filePath,
+    this.fileUrl,
     this.initialText,
+    this.fileUri,
     this.focusNode,
     this.verticalScrollController,
     this.horizontalScrollController,
@@ -388,8 +422,10 @@ class CodeForge extends StatefulWidget {
     this.autoIndent = true,
     this.enterSuggestion = false,
     this.suggestionMaxHeight,
+
     this.autoFocus = false,
     this.lineWrap = false,
+    this.enableMinimap = true,
     this.enableFolding = true,
     this.enableGuideLines = true,
     this.enableLocalSuggestions = false,
@@ -401,19 +437,22 @@ class CodeForge extends StatefulWidget {
     this.enableGutter = true,
     this.enableGutterDivider = false,
     this.deleteFoldRangeOnDeletingFirstLine = false,
+    this.minimapStyle,
     this.selectionStyle,
+    this.onGutterLineLongPress,
+    this.invisibleChars = const InvisibleCharsStyle(),
+
     this.gutterStyle,
     this.gutterBuilder,
     this.scrollbarDecoration,
     this.ghostTextStyle,
     this.suggestionStyle,
+    this.lspSuggestionBuilder,
     this.hoverDetailsStyle,
     this.matchHighlightStyle,
     this.extraLanguages = const [],
     this.finderBuilder,
     this.findController,
-    this.onGutterLineLongPress,
-    this.invisibleChars = const InvisibleCharsStyle(),
   }) : _tabSize = tabSize ?? (useSpaceAsTab ? 2 : 1);
 
   @override
@@ -444,30 +483,39 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
   late final ValueNotifier<bool> _selectionActiveNotifier, _isHoveringPopup;
   late final ValueNotifier<List<dynamic>?> _lspActionNotifier;
   late final UndoRedoController _undoRedoController;
-  late final String? _filePath;
+  late final String? _filePath, _fileUri, _fileUrl;
   late final FindController _findController;
-  late final VoidCallback _semanticTokensListener;
-  late final VoidCallback _controllerListener;
-  late final VoidCallback _scrollbarLineNumberListener;
-  late final bool _deleteFoldRangeOnDeletingFirstLine;
+  late final VoidCallback _semanticTokensListener, _controllerListener;
   late final VoidCallback _signatureListener, _hoverListener;
   late final VoidCallback _isHoveringPopupListener, _selectedSuggestionListener;
   late final VoidCallback _snippetSuggestionsListener, _snippetNotifierListener;
+  late final bool _deleteFoldRangeOnDeletingFirstLine;
   late bool _readOnly;
+  late SyntaxHighlighter _syntaxHighlighter;
   final ValueNotifier<Offset> _offsetNotifier = ValueNotifier(Offset(0, 0));
   final ValueNotifier<Offset?> _lspActionOffsetNotifier = ValueNotifier(null);
+  final ValueNotifier<(double, double)> _minimapHoverNotifier = ValueNotifier((
+    0,
+    0,
+  ));
   final ValueNotifier<int> _scrollbarLineNumberIndicator = ValueNotifier(1);
-  final _isMobile = Platform.isAndroid || Platform.isIOS;
+  final ValueNotifier<int> _minimapSelectionRevision = ValueNotifier(0);
+  final _isMobile =
+      defaultTargetPlatform == TargetPlatform.android ||
+      defaultTargetPlatform == TargetPlatform.iOS;
   final _suggScrollController = ScrollController();
   final _actionScrollController = ScrollController();
   final Map<String, String> _suggestionDetailsCache = {};
-  final _isMac = Platform.isMacOS;
+  final _isMac = defaultTargetPlatform == TargetPlatform.macOS;
   final GlobalKey _codeFieldKey = GlobalKey();
+  final ScrollController _minimapScrollCtrl = ScrollController();
   TextInputConnection? _connection;
   StreamSubscription? _lspResponsesSubscription;
   bool _isHovering = false, _isSignatureInvoked = false;
   bool _isMobileSuggActive = false, _isInjectingSnippets = false;
   bool _snippetsActive = false, _hoverSetByTap = false;
+  bool _minimapOverlayVisiblility = false, _isSyncingScroll = false;
+  bool _minimapOverlayHover = false;
   int _prevSnippetTextLength = 0, _semanticTokensVersion = 0;
   List<LspSemanticToken>? _semanticTokens;
   List<Map<String, dynamic>> _extraText = [];
@@ -479,6 +527,11 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
   @override
   void initState() {
     super.initState();
+    if (kIsWeb && widget.filePath != null) {
+      throw UnsupportedError(
+        'CodeForge.filePath is not supported on web. Use fileUri or fileUrl instead.',
+      );
+    }
     _controller = widget.controller ?? CodeForgeController();
 
     _controller.getFloatingCursorStartPosition = () {
@@ -520,7 +573,59 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
     _controller.userCodeAction = _fetchCodeActionsForCurrentPosition;
     _selectionStyle = widget.selectionStyle ?? CodeSelectionStyle();
     _undoRedoController = widget.undoController ?? UndoRedoController();
-    _filePath = widget.filePath;
+    _fileUrl = widget.fileUrl;
+    _syntaxHighlighter = SyntaxHighlighter(
+      language: _language,
+      extraLanguages: widget.extraLanguages,
+      editorTheme: _editorTheme,
+      baseTextStyle: widget.textStyle,
+      languageId: _controller.lspConfig?.languageId,
+      documentText: _controller.text,
+    );
+
+    _filePath = (() {
+      if (widget.filePath != null) {
+        if (widget.fileUrl != null) {
+          throw ArgumentError(
+            "Both `filePath` and `fileUrl` should not be provided.",
+          );
+        }
+
+        if (widget.fileUri != null) {
+          throw ArgumentError(
+            "Both `filePath` and `fileUri` should not be provided.",
+          );
+        }
+        return widget.filePath;
+      }
+    })();
+
+    _fileUri = (() {
+      String? filePath = widget.fileUri;
+
+      if (filePath == null &&
+          widget.fileUrl != null &&
+          _controller.lspConfig != null) {
+        try {
+          final uri = Uri.parse(widget.fileUrl!);
+          final filename = uri.pathSegments.isNotEmpty
+              ? uri.pathSegments.last
+              : 'untitled.txt';
+          final workspacePath = _controller.lspConfig!.workspacePath;
+          filePath = '$workspacePath/$filename';
+        } catch (e) {
+          debugPrint('Error parsing fileUrl: $e');
+        }
+      }
+
+      if (filePath == null && _controller.lspConfig != null) {
+        filePath = 'file:///workspace/untitled.${_language.name ?? 'txt'}';
+      }
+
+      _controller.fileUri = filePath;
+      return filePath;
+    })();
+
     _readOnly = widget.readOnly;
     _deleteFoldRangeOnDeletingFirstLine =
         widget.deleteFoldRangeOnDeletingFirstLine;
@@ -701,7 +806,9 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
 
     Future.microtask(CustomIcons.loadAllCustomFonts);
 
-    if (_filePath == null && _controller.lspConfig != null) {
+    if (_filePath == null &&
+        _fileUrl == null &&
+        _controller.lspConfig != null) {
       throw ArgumentError(
         "The `filePath` parameter cannot be null inorder to use `LspConfig`."
         "A valid file path is required to use the LSP services.",
@@ -715,7 +822,29 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
         );
       } else if (_filePath.isNotEmpty) {
         if (_controller.openedFile != _filePath) {
-          _controller.openedFile = _filePath;
+          _controller.openFile = _filePath;
+        }
+      }
+    } else if (widget.initialText != null && widget.initialText!.isNotEmpty) {
+      _controller.text = widget.initialText!;
+    }
+
+    if (_fileUrl != null) {
+      _controller.fileUrl = _fileUrl;
+      if (widget.initialText != null) {
+        throw ArgumentError(
+          'Cannot provide both fileUrl and initialText to CodeForge.',
+        );
+      } else if (_fileUrl.isNotEmpty) {
+        if (_controller.openedFile == null ||
+            _fileUri == null ||
+            _controller.openedFile != _fileUri) {
+          (() async {
+            await _loadContentFromUrl(_fileUrl);
+            if (mounted && _controller.openedFile != _fileUri) {
+              _controller.openFile = _fileUri;
+            }
+          })();
         }
       }
     } else if (widget.initialText != null && widget.initialText!.isNotEmpty) {
@@ -723,6 +852,7 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
     }
 
     _controllerListener = () {
+      _minimapSelectionRevision.value++;
       _resetCursorBlink();
       _updateScrollbarLineNumberIndicator();
 
@@ -761,9 +891,9 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
     };
 
     _controller.addListener(_controllerListener);
-
-    _scrollbarLineNumberListener = _updateScrollbarLineNumberIndicator;
-    _vscrollController.addListener(_scrollbarLineNumberListener);
+    _vscrollController.addListener(_updateScrollbarLineNumberIndicator);
+    _vscrollController.addListener(_updateMinimapScroll);
+    _minimapScrollCtrl.addListener(_updateVScrollFromMinimap);
 
     _hoverListener = () {
       final hov = _hoverNotifier.value;
@@ -919,6 +1049,29 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
     );
   }
 
+  Future<void> _loadContentFromUrl(String url) async {
+    try {
+      final response = await http.get(Uri.parse(url));
+
+      if (response.statusCode == 200) {
+        if (mounted) {
+          _controller.text = response.body;
+        }
+      } else {
+        debugPrint('Failed to load content from URL: ${response.statusCode}');
+        if (mounted) {
+          _controller.text =
+              '// Failed to load file: HTTP ${response.statusCode}';
+        }
+      }
+    } catch (e) {
+      debugPrint('Error loading content from URL: $e');
+      if (mounted) {
+        _controller.text = '// Error loading file: $e';
+      }
+    }
+  }
+
   void _updateScrollbarLineNumberIndicator() {
     final renderObject = _codeFieldKey.currentContext?.findRenderObject();
     if (renderObject is! _CodeFieldRenderer) return;
@@ -928,6 +1081,137 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
     );
     if (_scrollbarLineNumberIndicator.value != lineNumber) {
       _scrollbarLineNumberIndicator.value = lineNumber;
+    }
+  }
+
+  void _jumpToMinimapPosition(double position) {
+    if (!_vscrollController.hasClients || !_minimapScrollCtrl.hasClients) {
+      return;
+    }
+
+    final editor = _vscrollController.position;
+    final minimap = _minimapScrollCtrl.position;
+    if (!editor.hasContentDimensions ||
+        !minimap.hasContentDimensions ||
+        !editor.hasViewportDimension ||
+        !minimap.hasViewportDimension) {
+      return;
+    }
+
+    final editorDocumentHeight =
+        editor.maxScrollExtent + editor.viewportDimension;
+    if (editorDocumentHeight <= 0) return;
+
+    final overlayHeight = math.min(
+      minimap.viewportDimension,
+      minimap.viewportDimension *
+          editor.viewportDimension /
+          editorDocumentHeight,
+    );
+    final track = minimap.viewportDimension - overlayHeight;
+    if (track <= 0) return;
+
+    final progress = ((position - overlayHeight / 2) / track).clamp(0.0, 1.0);
+    _minimapScrollCtrl.jumpTo(progress * minimap.maxScrollExtent);
+  }
+
+  void _updateMinimapScroll() {
+    if (_isSyncingScroll ||
+        !_vscrollController.hasClients ||
+        !_minimapScrollCtrl.hasClients) {
+      return;
+    }
+
+    final editor = _vscrollController.position;
+    final minimap = _minimapScrollCtrl.position;
+
+    if (!editor.hasContentDimensions ||
+        !minimap.hasContentDimensions ||
+        !editor.hasViewportDimension ||
+        !minimap.hasViewportDimension) {
+      return;
+    }
+
+    final editorMax = editor.maxScrollExtent;
+    final minimapMax = minimap.maxScrollExtent;
+
+    final progress = editorMax > 0
+        ? (editor.pixels / editorMax).clamp(0.0, 1.0)
+        : 0.0;
+
+    final targetOffset = progress * minimapMax;
+
+    _isSyncingScroll = true;
+    try {
+      if ((minimap.pixels - targetOffset).abs() > 0.5) {
+        _minimapScrollCtrl.jumpTo(targetOffset);
+      }
+
+      final editorDocumentHeight =
+          editor.maxScrollExtent + editor.viewportDimension;
+
+      if (editorDocumentHeight > 0) {
+        final overlayHeight = math.min(
+          minimap.viewportDimension,
+          minimap.viewportDimension *
+              editor.viewportDimension /
+              editorDocumentHeight,
+        );
+        _minimapHoverNotifier.value = (progress, overlayHeight);
+      }
+    } finally {
+      _isSyncingScroll = false;
+    }
+  }
+
+  void _updateVScrollFromMinimap() {
+    if (_isSyncingScroll ||
+        !_vscrollController.hasClients ||
+        !_minimapScrollCtrl.hasClients) {
+      return;
+    }
+
+    final editor = _vscrollController.position;
+    final minimap = _minimapScrollCtrl.position;
+
+    if (!editor.hasContentDimensions || !minimap.hasContentDimensions) {
+      return;
+    }
+
+    final editorMax = editor.maxScrollExtent;
+    final minimapMax = minimap.maxScrollExtent;
+
+    final progress = minimapMax > 0
+        ? (minimap.pixels / minimapMax).clamp(0.0, 1.0)
+        : 0.0;
+
+    final targetOffset = progress * editorMax;
+
+    _isSyncingScroll = true;
+    try {
+      if ((editor.pixels - targetOffset).abs() > 0.5) {
+        _vscrollController.jumpTo(targetOffset);
+      }
+
+      if (editor.hasViewportDimension && minimap.hasViewportDimension) {
+        final editorDocumentHeight =
+            editor.maxScrollExtent + editor.viewportDimension;
+
+        if (editorDocumentHeight > 0) {
+          final overlayHeight = math.min(
+            minimap.viewportDimension,
+            minimap.viewportDimension *
+                editor.viewportDimension /
+                editorDocumentHeight,
+          );
+          final progress = editor.maxScrollExtent > 0
+              ? (editor.pixels / editor.maxScrollExtent).clamp(0.0, 1.0)
+              : 0.0;
+          _minimapHoverNotifier.value = (progress, overlayHeight);
+        }
+      }
+    } finally {
+      _isSyncingScroll = false;
     }
   }
 
@@ -983,35 +1267,6 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
     }
   }
 
-  /// Renders one suggestion label, with an optional caption supplied by the host.
-  ///
-  /// The caption is deliberately small and dim: it is secondary information and
-  /// must never push the label itself into an ellipsis on narrow screens.
-  Widget _suggestionLabelText(String label) {
-    final base =
-        _suggestionStyle.labelTextStyle ?? _suggestionStyle.textStyle;
-    final detail = _controller.suggestionDetails[label];
-    if (detail == null || detail.isEmpty) {
-      return Text(label, style: base, overflow: TextOverflow.ellipsis);
-    }
-    final small = base.copyWith(
-      fontSize: (base.fontSize ?? 14) * 0.78,
-      color: base.color?.withValues(alpha: 0.5),
-    );
-    return Text.rich(
-      TextSpan(
-        children: [
-          TextSpan(text: label),
-          TextSpan(text: '  ' + detail, style: small),
-        ],
-      ),
-      style: base,
-      maxLines: 1,
-      softWrap: false,
-      overflow: TextOverflow.ellipsis,
-    );
-  }
-
   String _getSuggestionCacheKey(dynamic item) {
     if (item is LspCompletion) {
       final map = item.completionItem;
@@ -1029,6 +1284,8 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
 
   Future<void> _fetchCodeActionsForCurrentPosition() async {
     if (_controller.lspConfig == null) return;
+    final currentFile = _controller.openedFile;
+    if (currentFile == null) return;
     final sel = _controller.selection;
     final cursor = sel.extentOffset;
     final line = _controller.getLineAtOffset(cursor);
@@ -1036,7 +1293,7 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
     final character = cursor - lineStart;
 
     final actions = await _controller.lspConfig!.getCodeActions(
-      filePath: _filePath!,
+      filePath: currentFile,
       startLine: line,
       startCharacter: character,
       endLine: line,
@@ -1106,8 +1363,10 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
       }
 
       if (_controller.lspConfig != null) {
+        final currentFile = _controller.openedFile;
+        if (currentFile == null) return;
         hoverMessage = await _controller.lspConfig!.getHover(
-          _filePath!,
+          currentFile,
           line,
           character,
         );
@@ -1183,7 +1442,9 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
   void dispose() {
     _controller.removeListener(_controllerListener);
     _controller.semanticTokens.removeListener(_semanticTokensListener);
-    _vscrollController.removeListener(_scrollbarLineNumberListener);
+    _vscrollController.removeListener(_updateScrollbarLineNumberIndicator);
+    _vscrollController.removeListener(_updateMinimapScroll);
+    _minimapScrollCtrl.removeListener(_updateVScrollFromMinimap);
     _lspSignatureNotifier.removeListener(_signatureListener);
     _hoverNotifier.removeListener(_hoverListener);
     _isHoveringPopup.removeListener(_isHoveringPopupListener);
@@ -1205,6 +1466,7 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
     _isHoveringPopup.dispose();
     _offsetNotifier.dispose();
     _lspActionOffsetNotifier.dispose();
+    _minimapSelectionRevision.dispose();
     _suggScrollController.dispose();
     _actionScrollController.dispose();
     _hoverTimer?.cancel();
@@ -1285,7 +1547,12 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
       _suggestionNotifier.value = null;
     }
 
-    _controller.pressHomeKey(isShiftPressed: withShift);
+    final renderer = _codeFieldKey.currentContext?.findRenderObject();
+    if (widget.lineWrap && renderer is _CodeFieldRenderer) {
+      renderer.moveToWrappedLineStart(isShiftPressed: withShift);
+    } else {
+      _controller.pressHomeKey(isShiftPressed: withShift);
+    }
   }
 
   void _handleEndKey(bool withShift) {
@@ -1293,7 +1560,26 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
       _suggestionNotifier.value = null;
     }
 
-    _controller.pressEndKey(isShiftPressed: withShift);
+    final renderer = _codeFieldKey.currentContext?.findRenderObject();
+    if (widget.lineWrap && renderer is _CodeFieldRenderer) {
+      renderer.moveToWrappedLineEnd(isShiftPressed: withShift);
+    } else {
+      _controller.pressEndKey(isShiftPressed: withShift);
+    }
+  }
+
+  void _moveVertical(bool down, bool withShift) {
+    final renderer = _codeFieldKey.currentContext?.findRenderObject();
+    if (widget.lineWrap && renderer is _CodeFieldRenderer) {
+      renderer.moveVerticallyInWrappedText(
+        down: down,
+        isShiftPressed: withShift,
+      );
+    } else if (down) {
+      _controller.pressDownArrowKey(isShiftPressed: withShift);
+    } else {
+      _controller.pressUpArrowKey(isShiftPressed: withShift);
+    }
   }
 
   Widget _buildContextMenu() {
@@ -1790,7 +2076,7 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
                                                 : RTLAwareScrollPhysics(
                                                     isRTL:
                                                         widget.textDirection ==
-                                                        TextDirection.rtl,
+                                                        .rtl,
                                                     isMobile: _isMobile,
                                                   ),
                                           ),
@@ -1802,12 +2088,10 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
                                       ),
                                       viewportBuilder: (_, voffset, hoffset) => CustomViewport(
                                         verticalOffset: voffset,
-                                        verticalAxisDirection:
-                                            AxisDirection.down,
+                                        verticalAxisDirection: .down,
                                         horizontalOffset: hoffset,
                                         horizontalAxisDirection:
-                                            widget.textDirection ==
-                                                TextDirection.rtl
+                                            widget.textDirection == .rtl
                                             ? AxisDirection.left
                                             : AxisDirection.right,
                                         mainAxis: Axis.vertical,
@@ -2099,9 +2383,7 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
                                                       event,
                                                       HardwareKeyboard.instance,
                                                     )) {
-                                                  _controller.pressUpArrowKey(
-                                                    isShiftPressed: true,
-                                                  );
+                                                  _moveVertical(false, true);
                                                   _commonKeyFunctions();
                                                   return KeyEventResult.handled;
                                                 }
@@ -2111,9 +2393,7 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
                                                       event,
                                                       HardwareKeyboard.instance,
                                                     )) {
-                                                  _controller.pressDownArrowKey(
-                                                    isShiftPressed: true,
-                                                  );
+                                                  _moveVertical(true, true);
                                                   _commonKeyFunctions();
                                                   return KeyEventResult.handled;
                                                 }
@@ -2123,9 +2403,7 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
                                                       event,
                                                       HardwareKeyboard.instance,
                                                     )) {
-                                                  _controller.pressHomeKey(
-                                                    isShiftPressed: true,
-                                                  );
+                                                  _handleHomeKey(true);
                                                   _commonKeyFunctions();
                                                   return KeyEventResult.handled;
                                                 }
@@ -2135,9 +2413,7 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
                                                       event,
                                                       HardwareKeyboard.instance,
                                                     )) {
-                                                  _controller.pressEndKey(
-                                                    isShiftPressed: true,
-                                                  );
+                                                  _handleEndKey(true);
                                                   _commonKeyFunctions();
                                                   return KeyEventResult.handled;
                                                 }
@@ -2655,12 +2931,6 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
                                                       }
 
                                                       if (_controller
-                                                          .hasMultiSelections) {
-                                                        _controller
-                                                            .deleteMultiSelections(
-                                                              forward: false,
-                                                            );
-                                                      } else if (_controller
                                                           .hasMultiCursors) {
                                                         _controller
                                                             .backspaceAtAllCursors();
@@ -2686,12 +2956,6 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
                                                             .handled;
                                                       }
                                                       if (_controller
-                                                          .hasMultiSelections) {
-                                                        _controller
-                                                            .deleteMultiSelections(
-                                                              forward: true,
-                                                            );
-                                                      } else if (_controller
                                                           .hasMultiCursors) {
                                                         _controller
                                                             .deleteAtAllCursors();
@@ -2711,11 +2975,10 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
 
                                                     case LogicalKeyboardKey
                                                         .arrowDown:
-                                                      _controller
-                                                          .pressDownArrowKey(
-                                                            isShiftPressed:
-                                                                isShiftPressed,
-                                                          );
+                                                      _moveVertical(
+                                                        true,
+                                                        isShiftPressed,
+                                                      );
 
                                                       if (_controller
                                                           .hasMultiCursors) {
@@ -2732,11 +2995,10 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
 
                                                     case LogicalKeyboardKey
                                                         .arrowUp:
-                                                      _controller
-                                                          .pressUpArrowKey(
-                                                            isShiftPressed:
-                                                                isShiftPressed,
-                                                          );
+                                                      _moveVertical(
+                                                        false,
+                                                        isShiftPressed,
+                                                      );
 
                                                       if (_controller
                                                           .hasMultiCursors) {
@@ -2803,8 +3065,6 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
                                                               .isReplaceMode =
                                                           false;
                                                       _aiNotifier.value = null;
-                                                      _controller
-                                                          .clearGhostText();
                                                       _suggestionNotifier
                                                               .value =
                                                           null;
@@ -2893,6 +3153,8 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
                                                 context: context,
                                                 controller: _controller,
                                                 editorTheme: _editorTheme,
+                                                syntaxHighlighter:
+                                                    _syntaxHighlighter,
                                                 language: _language,
                                                 extraLanguages:
                                                     widget.extraLanguages,
@@ -2927,8 +3189,8 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
                                                     widget.enableGutterDivider,
                                                 gutterStyle: _gutterStyle,
                                                 selectionStyle: _selectionStyle,
-                                                diagnostics:
-                                                    _diagnosticsNotifier.value,
+                                                diagnosticsNotifier:
+                                                    _diagnosticsNotifier,
                                                 isMobile: _isMobile,
                                                 selectionActiveNotifier:
                                                     _selectionActiveNotifier,
@@ -2960,7 +3222,7 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
                                                     _lspActionOffsetNotifier,
                                                 signatureNotifier:
                                                     _lspSignatureNotifier,
-                                                filePath: _filePath,
+                                                filePath: _filePath ?? _fileUri,
                                                 textDirection:
                                                     widget.textDirection,
                                                 onHoverSetByTap: () {
@@ -3269,7 +3531,7 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
                               _suggestionStyle.itemHeight ?? 24.0;
                           final estimatedHeight = min(
                             sugg.length * itemExtent,
-                            _suggestionStyle.maxHeight ?? 400.0,
+                            400.0,
                           );
                           double adjustedLeft = offset.dx;
                           if (adjustedLeft + suggestionWidth > screenWidth) {
@@ -3308,8 +3570,7 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
                                     left: adjustedLeft,
                                     child: ConstrainedBox(
                                       constraints: BoxConstraints(
-                                        maxHeight:
-                                            _suggestionStyle.maxHeight ?? 400.0,
+                                        maxHeight: _suggestionStyle.maxHeight ?? 400.0,
                                         maxWidth: 400,
                                         minWidth: 70,
                                       ),
@@ -3538,6 +3799,22 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
                                                             .center,
                                                     children: [
                                                       if (item
+                                                              is LspCompletion &&
+                                                          widget.lspSuggestionBuilder !=
+                                                              null)
+                                                        Expanded(
+                                                          child: widget.lspSuggestionBuilder!(
+                                                            context,
+                                                            item,
+                                                            ((!_isMobile &&
+                                                                    (indx ==
+                                                                        _sugSelIndex)) ||
+                                                                _controller
+                                                                        .currentlySelectedSuggestion ==
+                                                                    indx),
+                                                          ),
+                                                        )
+                                                      else if (item
                                                           is LspCompletion) ...[
                                                         item.icon,
                                                         const SizedBox(
@@ -3653,10 +3930,17 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
                                                       ],
                                                       if (item is String)
                                                         Expanded(
-                                                          child:
-                                                              _suggestionLabelText(
-                                                                item,
-                                                              ),
+                                                          child: Text(
+                                                            item,
+                                                            style:
+                                                                _suggestionStyle
+                                                                    .labelTextStyle ??
+                                                                _suggestionStyle
+                                                                    .textStyle,
+                                                            overflow:
+                                                                TextOverflow
+                                                                    .ellipsis,
+                                                          ),
                                                         ),
                                                     ],
                                                   ),
@@ -4126,7 +4410,7 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
                         left: offset.dx,
                         child: ConstrainedBox(
                           constraints: BoxConstraints(
-                            maxHeight: 400,
+                            maxHeight: _suggestionStyle.maxHeight ?? 400.0,
                             maxWidth: 400,
                             minWidth: 70,
                           ),
@@ -4248,6 +4532,197 @@ class _CodeForgeState extends State<CodeForge> with TickerProviderStateMixin {
                       );
                     },
                   ),
+                  if (widget.enableMinimap)
+                    Positioned(
+                      right: widget.textDirection == .ltr
+                          ? _scrollbarDecoration.thickness
+                          : null,
+                      left: widget.textDirection == .rtl
+                          ? _scrollbarDecoration.thickness
+                          : null,
+                      top: 0,
+                      height: editorHeight,
+                      child: ClipRect(
+                        child: MouseRegion(
+                          onEnter: (_) {
+                            if (!_minimapOverlayVisiblility) {
+                              setState(() => _minimapOverlayVisiblility = true);
+                            }
+                          },
+                          onExit: (_) {
+                            if (_minimapOverlayVisiblility) {
+                              setState(
+                                () => _minimapOverlayVisiblility = false,
+                              );
+                            }
+                          },
+                          child: Stack(
+                            children: [
+                              Listener(
+                                onPointerSignal: (event) {
+                                  if (event is PointerScrollEvent) {
+                                    GestureBinding
+                                        .instance
+                                        .pointerSignalResolver
+                                        .register(event, (e) {
+                                          final scroll =
+                                              e as PointerScrollEvent;
+                                          final ctrl = _vscrollController;
+                                          if (!ctrl.hasClients) return;
+
+                                          const speed = 0.4;
+                                          final target =
+                                              (ctrl.offset +
+                                                      scroll.scrollDelta.dy *
+                                                          speed)
+                                                  .clamp(
+                                                    ctrl
+                                                        .position
+                                                        .minScrollExtent,
+                                                    ctrl
+                                                        .position
+                                                        .maxScrollExtent,
+                                                  );
+                                          ctrl.jumpTo(target);
+                                        });
+                                  }
+                                },
+                                onPointerDown: (event) {
+                                  _jumpToMinimapPosition(
+                                    event.localPosition.dy,
+                                  );
+                                },
+                                child: SingleChildScrollView(
+                                  controller: _minimapScrollCtrl,
+                                  physics: NeverScrollableScrollPhysics(),
+                                  child: CustomPaint(
+                                    size: Size(
+                                      widget.minimapStyle?.width ??
+                                          constraints.maxWidth *
+                                              (_isMobile ? 0.15 : 0.065),
+                                      _controller.lineCount *
+                                          (widget.minimapStyle?.lineHeight ??
+                                              3),
+                                    ),
+                                    painter: MiniMapPainter(
+                                      fontSize:
+                                          widget.minimapStyle?.fontSize ?? 2.5,
+                                      lineHeight:
+                                          widget.minimapStyle?.lineHeight ?? 3,
+                                      controller: _controller,
+                                      bgColor:
+                                          widget
+                                              .minimapStyle
+                                              ?.backgroundColor ??
+                                          (_editorTheme['root']!.color ??
+                                                  Colors.grey[400]!)
+                                              .withAlpha(6),
+                                      scrollCtrl: _minimapScrollCtrl,
+                                      lineWrap: widget.lineWrap,
+                                      highlighter: _syntaxHighlighter,
+                                      textDirection: widget.textDirection,
+                                      selectionColor:
+                                          _selectionStyle.selectionColor,
+                                      selectionRepaint:
+                                          _minimapSelectionRevision,
+                                      diagnosticsRepaint: _diagnosticsNotifier,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              if (_minimapOverlayVisiblility || _isMobile)
+                                ValueListenableBuilder<(double, double)>(
+                                  valueListenable: _minimapHoverNotifier,
+                                  builder: (_, miniMapVal, _) {
+                                    final editor = _vscrollController.position;
+                                    final minimap = _minimapScrollCtrl.position;
+
+                                    if (!editor.hasViewportDimension ||
+                                        !minimap.hasViewportDimension) {
+                                      return const SizedBox.shrink();
+                                    }
+                                    final overlayHeight = miniMapVal.$2;
+                                    final track = math.max(
+                                      0.0,
+                                      minimap.viewportDimension - overlayHeight,
+                                    );
+                                    return Positioned(
+                                      top: miniMapVal.$1 * track,
+                                      width:
+                                          widget.minimapStyle?.width ??
+                                          constraints.maxWidth *
+                                              (_isMobile ? 0.15 : 0.065),
+                                      height: overlayHeight,
+                                      child: GestureDetector(
+                                        onVerticalDragUpdate: (details) {
+                                          if (!_vscrollController.hasClients) {
+                                            return;
+                                          }
+
+                                          final ed =
+                                              _vscrollController.position;
+
+                                          if (track <= 0) return;
+
+                                          final delta =
+                                              details.primaryDelta ?? 0;
+                                          _vscrollController.jumpTo(
+                                            (ed.pixels +
+                                                    delta *
+                                                        ed.maxScrollExtent /
+                                                        track)
+                                                .clamp(
+                                                  ed.minScrollExtent,
+                                                  ed.maxScrollExtent,
+                                                ),
+                                          );
+                                        },
+                                        child: MouseRegion(
+                                          onEnter: (_) {
+                                            if (!_minimapOverlayHover) {
+                                              setState(() {
+                                                _minimapOverlayHover = true;
+                                              });
+                                            }
+                                          },
+                                          onExit: (_) {
+                                            if (_minimapOverlayHover) {
+                                              setState(() {
+                                                _minimapOverlayHover = false;
+                                              });
+                                            }
+                                          },
+                                          child: Container(
+                                            decoration: BoxDecoration(
+                                              color:
+                                                  (_minimapOverlayHover
+                                                      ? widget
+                                                            .minimapStyle
+                                                            ?.overlayHoverColor
+                                                      : widget
+                                                            .minimapStyle
+                                                            ?.overlayColor) ??
+                                                  (_editorTheme['root']!
+                                                              .color ??
+                                                          Colors.grey[400]!)
+                                                      .withAlpha(
+                                                        _minimapOverlayHover
+                                                            ? 60
+                                                            : 30,
+                                                      ),
+                                              borderRadius: .circular(3),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -4360,6 +4835,7 @@ class _CodeField extends LeafRenderObjectWidget {
   final CodeForgeController controller;
   final Map<String, TextStyle> editorTheme;
   final Mode language;
+  final SyntaxHighlighter syntaxHighlighter;
   final List<Mode> extraLanguages;
   final String? languageId;
   final LspConfig? lspConfig;
@@ -4375,7 +4851,7 @@ class _CodeField extends LeafRenderObjectWidget {
   final bool enableFolding, enableGuideLines, enableGutter, enableGutterDivider;
   final GutterStyle gutterStyle;
   final CodeSelectionStyle selectionStyle;
-  final List<LspErrors> diagnostics;
+  final ValueNotifier<List<LspErrors>> diagnosticsNotifier;
   final ValueNotifier<bool> selectionActiveNotifier, isHoveringPopup;
   final ValueNotifier<Offset> contextMenuOffsetNotifier, offsetNotifier;
   final ValueNotifier<(Offset, Map<String, int>)?> hoverNotifier;
@@ -4399,6 +4875,7 @@ class _CodeField extends LeafRenderObjectWidget {
     required this.controller,
     required this.editorTheme,
     required this.language,
+    required this.syntaxHighlighter,
     required this.extraLanguages,
     required this.vscrollController,
     required this.hscrollController,
@@ -4413,7 +4890,7 @@ class _CodeField extends LeafRenderObjectWidget {
     required this.gutterStyle,
     required this.gutterBuilder,
     required this.selectionStyle,
-    required this.diagnostics,
+    required this.diagnosticsNotifier,
     required this.isMobile,
     required this.selectionActiveNotifier,
     required this.contextMenuOffsetNotifier,
@@ -4451,6 +4928,7 @@ class _CodeField extends LeafRenderObjectWidget {
       controller: controller,
       editorTheme: editorTheme,
       language: language,
+      syntaxHighlighter: syntaxHighlighter,
       extraLanguages: extraLanguages,
       languageId: languageId,
       lspConfig: lspConfig,
@@ -4470,7 +4948,7 @@ class _CodeField extends LeafRenderObjectWidget {
       gutterStyle: gutterStyle,
       gutterBuilder: gutterBuilder,
       selectionStyle: selectionStyle,
-      diagnostics: diagnostics,
+      diagnosticsNotifier: diagnosticsNotifier,
       isMobile: isMobile,
       selectionActiveNotifier: selectionActiveNotifier,
       contextMenuOffsetNotifier: contextMenuOffsetNotifier,
@@ -4508,7 +4986,6 @@ class _CodeField extends LeafRenderObjectWidget {
       });
     }
     renderObject
-      ..updateDiagnostics(diagnostics)
       ..updateScreenWidth()
       ..editorTheme = editorTheme
       ..language = language
@@ -4580,15 +5057,15 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
   final _dtap = DoubleTapGestureRecognizer();
   final _onetap = TapGestureRecognizer();
   final GutterBuilder? gutterBuilder;
+  final ValueNotifier<List<LspErrors>> diagnosticsNotifier;
   late double _gutterPadding;
-  late final Paint _caretPainter;
-  late final Paint _bracketHighlightPainter;
+  late final Paint _caretPainter, _bracketHighlightPainter;
   late final LayoutMap _layoutMap;
   late double _lineHeight;
   late ui.ParagraphStyle _paragraphStyle;
   late ui.TextStyle _uiTextStyle;
-  late SyntaxHighlighter _syntaxHighlighter;
   late double _gutterWidth;
+  SyntaxHighlighter syntaxHighlighter;
   TextStyle? _ghostTextStyle;
   Map<String, TextStyle> _editorTheme;
   Mode _language;
@@ -4598,10 +5075,9 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
   TextStyle? _textStyle;
   GutterStyle _gutterStyle;
   CodeSelectionStyle _selectionStyle;
-  List<LspErrors> _diagnostics;
+  List<LspErrors> _diagnostics = [];
   int _cachedCaretOffset = -1, _cachedCaretLine = 0, _cachedCaretLineStart = 0;
-  Rect? _lastImeCaretRect;
-  Rect? _lastImeComposingRect;
+  Rect? _lastImeCaretRect, _lastImeComposingRect;
   Size? _lastImeEditableSize;
   double _imeComposingCaretDx = 0.0, _imeComposingWidth = 0.0;
   double _screenWidth = 0.0;
@@ -4627,23 +5103,17 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
   bool _caretSyncAfterLayoutScheduled = false;
   TextDirection _textDirection;
   Map<int, FoldRange>? _lastLspFoldRanges;
-
-  /// 宿主注入的折叠范围（`#region` 等）上一版，用来发现「宿主重设了」。
   Map<int, FoldRange>? _lastCustomFoldRanges;
   Rect? _startHandleRect, _endHandleRect, _normalHandle;
   double _longLineWidth = 0.0, _wrapWidth = double.infinity;
   List<double> _wrappedHeightDeltas = const [];
   int _wrappedHeightIndexLineCount = -1;
-  double _wrappedHeightEstimate = 0.0;
-  bool _wrappedHeightEstimateFromSamples = false;
-  double _cachedRtlContentWidth = 0.0;
-  Timer? _resizeTimer, _layoutDebounceTimer;
-  Timer? _bracketHighlightResumeTimer;
+  double _wrappedHeightEstimate = 0.0, _cachedRtlContentWidth = 0.0;
+  double _cachedTotalHeight = 0.0;
+  Timer? _resizeTimer, _layoutDebounceTimer, _bracketHighlightResumeTimer;
   int _lastSemanticTokenRequestVersion = -1;
   int _lastSemanticTokenRequestStartLine = -1;
-  int _lastSemanticTokenRequestEndLine = -1;
-  int _semanticTokenRequestSerial = 0;
-  double _cachedTotalHeight = 0.0;
+  int _lastSemanticTokenRequestEndLine = -1, _semanticTokenRequestSerial = 0;
   String? _aiResponse, _lastProcessedText;
   int _lastProcessedContentVersion = -1;
   TextSelection? _lastSelectionForAi;
@@ -4654,8 +5124,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
   int? _ghostTextAnchorLine, _highlightedLine;
   int _lastAppliedSemanticVersion = -1, _lastDocumentVersion = -1;
   bool _suspendBracketHighlight = false;
-  int _previousLineCount = 0;
-  int _ghostTextLineCount = 0, _cachedLineCount = 0;
+  int _previousLineCount = 0, _ghostTextLineCount = 0, _cachedLineCount = 0;
   int _virtualRemovedTotalLineCount = 0;
   Animation<double>? _lineHighlightAnimation;
 
@@ -4671,7 +5140,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
   void updateSemanticTokens(List<LspSemanticToken> tokens, int version) {
     if (version < _lastAppliedSemanticVersion) return;
     _lastAppliedSemanticVersion = version;
-    _syntaxHighlighter.updateSemanticTokens(
+    syntaxHighlighter.updateSemanticTokens(
       tokens,
       controller.getLineText,
       controller.lineCount,
@@ -4776,6 +5245,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
   Future<void> _runAsyncFoldComputation() async {
     if (!enableFolding) return;
     if (controller.lspFoldRanges != null) return;
+    if (controller.lineCount > 100000) return;
 
     _asyncFoldComputationPending = true;
 
@@ -4804,7 +5274,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
   }
 
   void _checkDocumentVersionAndClearCache() {
-    final currentDocVersion = _syntaxHighlighter.documentVersion;
+    final currentDocVersion = syntaxHighlighter.documentVersion;
     if (currentDocVersion != _lastDocumentVersion) {
       _lastDocumentVersion = currentDocVersion;
       _paragraphCache.clear();
@@ -4835,27 +5305,20 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     if (controller.lineCount <= 0) return;
 
     final currentVersion = controller.documentVersion;
-    final buffer = kSemanticTokenViewportPaddingLines;
-    final startLine = (firstVisibleLine - buffer)
-        .clamp(0, controller.lineCount - 1)
-        .toInt();
-    final endLine = (lastVisibleLine + buffer)
-        .clamp(0, controller.lineCount - 1)
-        .toInt();
 
     if (_lastSemanticTokenRequestVersion == currentVersion &&
-        _lastSemanticTokenRequestStartLine == startLine &&
-        _lastSemanticTokenRequestEndLine == endLine) {
+        _lastSemanticTokenRequestStartLine == firstVisibleLine &&
+        _lastSemanticTokenRequestEndLine == lastVisibleLine) {
       return;
     }
 
     _lastSemanticTokenRequestVersion = currentVersion;
-    _lastSemanticTokenRequestStartLine = startLine;
-    _lastSemanticTokenRequestEndLine = endLine;
+    _lastSemanticTokenRequestStartLine = firstVisibleLine;
+    _lastSemanticTokenRequestEndLine = lastVisibleLine;
 
     _semanticTokenTimer?.cancel();
     final requestSerial = ++_semanticTokenRequestSerial;
-    _semanticTokenTimer = Timer(const Duration(milliseconds: 180), () async {
+    _semanticTokenTimer = Timer(const Duration(milliseconds: 200), () async {
       if (_semanticTokenRequestSerial != requestSerial) return;
       if (controller.documentVersion != currentVersion ||
           controller.openedFile != currentFile ||
@@ -4863,14 +5326,14 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
         return;
       }
 
-      final endLineText = controller.getLineText(endLine);
+      final endLineText = controller.getLineText(lastVisibleLine);
 
       try {
         final tokens = await config.getSemanticTokensRange(
           currentFile,
-          startLine: startLine,
+          startLine: firstVisibleLine,
           startCharacter: 0,
-          endLine: endLine,
+          endLine: lastVisibleLine,
           endCharacter: endLineText.length,
         );
 
@@ -4885,13 +5348,6 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
         debugPrint('Error fetching visible semantic tokens: $e');
       }
     });
-  }
-
-  void updateDiagnostics(List<LspErrors> diagnostics) {
-    if (_diagnostics != diagnostics) {
-      _diagnostics = diagnostics;
-      markNeedsPaint();
-    }
   }
 
   ui.Paragraph _buildParagraph(String text, {double? width}) {
@@ -4912,7 +5368,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
   }) {
     final fontSize = textStyle?.fontSize ?? 14.0;
     final fontFamily = textStyle?.fontFamily;
-    return _syntaxHighlighter.buildHighlightedParagraph(
+    return syntaxHighlighter.buildHighlightedParagraph(
       lineIndex,
       text,
       _paragraphStyle,
@@ -4928,7 +5384,9 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     _wrappedHeightDeltas = const [];
     _wrappedHeightIndexLineCount = -1;
     _wrappedHeightEstimate = 0.0;
-    _wrappedHeightEstimateFromSamples = false;
+    _lineOffsetCache.clear();
+    _caretInfoCache.clear();
+    _cachedCaretOffset = -1;
   }
 
   void _removeWrappedLineHeight(int lineIndex) {
@@ -4981,13 +5439,17 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
   }
 
   double _wrappedLineYOffset(int lineIndex) {
+    final lineCount = controller.lineCount;
+    if (_lineHeightCache.length < lineCount) {
+      for (int i = 0; i < lineCount; i++) {
+        _getWrappedLineHeight(i);
+      }
+    }
     _ensureWrappedHeightIndex();
-    final clamped = lineIndex.clamp(0, controller.lineCount);
+    final clamped = lineIndex.clamp(0, lineCount);
     return clamped * _wrappedHeightEstimate +
         _wrappedHeightDeltaBefore(clamped);
   }
-
-  double _wrappedContentHeight() => _wrappedLineYOffset(controller.lineCount);
 
   int _findWrappedLineByYPosition(double yPosition) {
     _ensureWrappedHeightIndex();
@@ -5009,10 +5471,16 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
 
   void _cacheWrappedLineHeight(int lineIndex, double height) {
     final previous = _lineHeightCache[lineIndex];
+    if (previous != null && (previous - height).abs() < 0.01) {
+      return;
+    }
     _ensureWrappedHeightIndex();
     final oldHeight = previous ?? _wrappedHeightEstimate;
     _lineHeightCache[lineIndex] = height;
     _addWrappedHeightDelta(lineIndex, height - oldHeight);
+    _lineOffsetCache.clear();
+    _caretInfoCache.clear();
+    _cachedCaretOffset = -1;
   }
 
   _CodeFieldRenderer({
@@ -5020,6 +5488,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     required this.vscrollController,
     required this.hscrollController,
     required this.focusNode,
+    required this.syntaxHighlighter,
     required this.caretBlinkController,
     required this.lineHighlightController,
     required this.isMobile,
@@ -5048,7 +5517,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     required GutterStyle gutterStyle,
     required this.gutterBuilder,
     required this._selectionStyle,
-    required this._diagnostics,
+    required this.diagnosticsNotifier,
     this.languageId,
     this.lspConfig,
     this.filePath,
@@ -5074,14 +5543,6 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
 
     _screenWidth = MediaQuery.sizeOf(context).width;
     _lineHeight = fontSize * lineHeightMultiplier;
-
-    _syntaxHighlighter = SyntaxHighlighter(
-      language: _language,
-      extraLanguages: _extraLanguages,
-      editorTheme: _editorTheme,
-      baseTextStyle: _textStyle,
-      languageId: languageId,
-    );
     _layoutMap = LayoutMap();
     _rebuildLayoutMap();
 
@@ -5208,6 +5669,10 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
       markNeedsPaint();
     });
 
+    diagnosticsNotifier.addListener(() {
+      _diagnostics = diagnosticsNotifier.value;
+    });
+
     caretBlinkController.addListener(markNeedsPaint);
     controller.addListener(_onControllerChange);
 
@@ -5307,15 +5772,16 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     if (identical(theme, _editorTheme)) return;
     _editorTheme = theme;
     try {
-      _syntaxHighlighter.dispose();
+      syntaxHighlighter.dispose();
     } catch (_) {}
 
-    _syntaxHighlighter = SyntaxHighlighter(
+    syntaxHighlighter = SyntaxHighlighter(
       language: language,
       extraLanguages: _extraLanguages,
       editorTheme: theme,
       baseTextStyle: textStyle,
       languageId: languageId,
+      documentText: controller.text,
     );
     _paragraphCache.clear();
     _bracketCache.clear();
@@ -5327,14 +5793,15 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     if (identical(lang, _language)) return;
     _language = lang;
     try {
-      _syntaxHighlighter.dispose();
+      syntaxHighlighter.dispose();
     } catch (_) {}
-    _syntaxHighlighter = SyntaxHighlighter(
+    syntaxHighlighter = SyntaxHighlighter(
       language: lang,
       extraLanguages: _extraLanguages,
       editorTheme: editorTheme,
       baseTextStyle: textStyle,
       languageId: languageId,
+      documentText: controller.text,
     );
     _paragraphCache.clear();
     _bracketCache.clear();
@@ -5385,14 +5852,15 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     _bracketHighlightPainter.color = color;
 
     try {
-      _syntaxHighlighter.dispose();
+      syntaxHighlighter.dispose();
     } catch (_) {}
-    _syntaxHighlighter = SyntaxHighlighter(
+    syntaxHighlighter = SyntaxHighlighter(
       language: language,
       extraLanguages: _extraLanguages,
       editorTheme: editorTheme,
       baseTextStyle: style,
       languageId: languageId,
+      documentText: controller.text,
     );
 
     _paragraphCache.clear();
@@ -5431,14 +5899,15 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     if (listEquals(value, _extraLanguages)) return;
     _extraLanguages = value;
     try {
-      _syntaxHighlighter.dispose();
+      syntaxHighlighter.dispose();
     } catch (_) {}
-    _syntaxHighlighter = SyntaxHighlighter(
+    syntaxHighlighter = SyntaxHighlighter(
       language: language,
       extraLanguages: _extraLanguages,
       editorTheme: editorTheme,
       baseTextStyle: textStyle,
       languageId: languageId,
+      documentText: controller.text,
     );
     _paragraphCache.clear();
     _bracketCache.clear();
@@ -5482,12 +5951,6 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     markNeedsPaint();
   }
 
-  set enableGuideLines(bool value) {
-    if (_enableGuideLines == value) return;
-    _enableGuideLines = value;
-    markNeedsPaint();
-  }
-
   set invisibleChars(InvisibleCharsStyle value) {
     if (_invisibleChars == value) return;
     _invisibleChars = value;
@@ -5495,6 +5958,12 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
   }
 
   InvisibleCharsStyle get invisibleChars => _invisibleChars;
+
+  set enableGuideLines(bool value) {
+    if (_enableGuideLines == value) return;
+    _enableGuideLines = value;
+    markNeedsPaint();
+  }
 
   set enableGutter(bool value) {
     if (_enableGutter == value) return;
@@ -5549,14 +6018,16 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
 
     if (caretY >= 0 && caretY <= vScrollOffset + (innerPadding?.top ?? 0)) {
       final targetOffset = caretY - (innerPadding?.top ?? 0);
-      vscrollController.jumpTo(
-        targetOffset.clamp(0, vscrollController.position.maxScrollExtent),
-      );
+      final nextOffset = targetOffset
+          .clamp(0.0, vscrollController.position.maxScrollExtent)
+          .toDouble();
+      vscrollController.jumpTo(nextOffset);
     } else if (caretY + caretHeight > vScrollOffset + viewportHeight) {
       final targetOffset = caretY + caretHeight - viewportHeight;
-      vscrollController.jumpTo(
-        targetOffset.clamp(0, vscrollController.position.maxScrollExtent),
-      );
+      final nextOffset = targetOffset
+          .clamp(0.0, vscrollController.position.maxScrollExtent)
+          .toDouble();
+      vscrollController.jumpTo(nextOffset);
     }
 
     if (isRTL) {
@@ -5587,8 +6058,25 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     }
   }
 
+  void _ensureCaretVisibleForCurrentLayout() {
+    if (_isFoldToggleInProgress) return;
+    if (lineWrap) {
+      _scheduleCaretSyncAfterLayout();
+    } else {
+      _ensureCaretVisible();
+    }
+  }
+
   void _deferLayout({required int lineDelta}) {
     _layoutDebounceTimer?.cancel();
+
+    if (lineWrap) {
+      _isDeferringLayout = false;
+      markNeedsLayout();
+      markNeedsPaint();
+      _scheduleCaretSyncAfterLayout();
+      return;
+    }
 
     if (lineDelta.abs() <= 4) {
       _isDeferringLayout = false;
@@ -5607,7 +6095,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     }
     _previousLineCount = _cachedLineCount;
 
-    if (!_isFoldToggleInProgress) {
+    if (!_isFoldToggleInProgress && !lineWrap) {
       _ensureCaretVisible();
     }
     markNeedsPaint();
@@ -5624,12 +6112,23 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     _caretSyncAfterLayoutScheduled = true;
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _caretSyncAfterLayoutScheduled = false;
-      if (!attached) return;
-      if (!vscrollController.hasClients || !hscrollController.hasClients) {
+      if (!attached) {
+        _caretSyncAfterLayoutScheduled = false;
         return;
       }
-      _ensureCaretVisible();
+      if (!vscrollController.hasClients || !hscrollController.hasClients) {
+        _caretSyncAfterLayoutScheduled = false;
+        return;
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _caretSyncAfterLayoutScheduled = false;
+        if (!attached ||
+            !vscrollController.hasClients ||
+            !hscrollController.hasClients) {
+          return;
+        }
+        _ensureCaretVisible();
+      });
     });
   }
 
@@ -5661,8 +6160,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
   }
 
   void _onControllerChange() {
-    _syncCustomFoldRanges();
-    if (controller.lspFoldRanges != _lastLspFoldRanges) {
+    _syncCustomFoldRanges();    if (controller.lspFoldRanges != _lastLspFoldRanges) {
       _lastLspFoldRanges = controller.lspFoldRanges;
 
       if (controller.lspFoldRanges != null) {
@@ -5744,12 +6242,6 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
       return;
     }
 
-    if (controller.extraHighlightsChanged) {
-      controller.extraHighlightsChanged = false;
-      markNeedsPaint();
-      return;
-    }
-
     if (controller.multiCursorsChanged) {
       controller.multiCursorsChanged = false;
       markNeedsPaint();
@@ -5798,9 +6290,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     if (controller.imeCompositionChanged) {
       controller.imeCompositionChanged = false;
       _caretInfoCache.clear();
-      if (!_isFoldToggleInProgress) {
-        _ensureCaretVisible();
-      }
+      _ensureCaretVisibleForCurrentLayout();
       if (controller.contentVersion == _lastProcessedContentVersion) {
         markNeedsPaint();
         return;
@@ -5811,9 +6301,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
 
     if (controller.selectionOnly) {
       controller.selectionOnly = false;
-      if (!_isFoldToggleInProgress) {
-        _ensureCaretVisible();
-      }
+      _ensureCaretVisibleForCurrentLayout();
 
       if (isMobile && controller.selection.isCollapsed) {
         _showBubble = true;
@@ -5838,9 +6326,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
 
     if (controller.bufferNeedsRepaint) {
       controller.bufferNeedsRepaint = false;
-      if (!_isFoldToggleInProgress) {
-        _ensureCaretVisible();
-      }
+      _ensureCaretVisibleForCurrentLayout();
       markNeedsPaint();
       return;
     }
@@ -5872,8 +6358,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
       final oldEnd = dirtyRange.start + removedLength;
       final deletedText = previousText.substring(dirtyRange.start, oldEnd);
       final editLine = controller.getLineAtOffset(dirtyRange.start);
-
-      _syntaxHighlighter.applyDocumentEdit(
+      syntaxHighlighter.applyDocumentEdit(
         editLine,
         dirtyRange.start,
         oldEnd,
@@ -5907,7 +6392,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
       } else {
         _lineHeightCache.remove(affectedLine);
       }
-      _syntaxHighlighter.invalidateLines({affectedLine});
+      syntaxHighlighter.invalidateLines({affectedLine});
     }
     controller.clearDirtyRegion();
 
@@ -5923,7 +6408,6 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
       _lineOffsetCache.clear();
       _caretInfoCache.clear();
       _cachedCaretOffset = -1;
-
       final startInvalidation = insertionLine > 0 ? insertionLine - 1 : 0;
 
       _lineTextCache.clear();
@@ -5938,7 +6422,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
       _searchHighlightCache.clear();
       _lineIndentCache.clear();
       _bracketCache.clear();
-      _syntaxHighlighter.invalidateAll();
+      syntaxHighlighter.invalidateAll();
 
       if (enableGutter && gutterStyle.gutterWidth == null) {
         final fontSize = textStyle?.fontSize ?? 14.0;
@@ -6033,15 +6517,14 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
                   lineIdx <= f.endIndex,
             );
             _layoutMap.insertLine(
-              lineIdx: BigInt.from(lineIdx),
-              lenChars: BigInt.from(controller.getLineText(lineIdx).length),
+              lineIdx: lineIdx,
               height: _lineHeight,
               isFolded: isFolded,
             );
           }
         } else if (lineDelta < 0) {
           for (int i = 0; i < -lineDelta; i++) {
-            _layoutMap.removeLine(lineIdx: BigInt.from(insertionLine + 1));
+            _layoutMap.removeLine(lineIdx: insertionLine + 1);
           }
           _updateLayoutMapLine(insertionLine);
         }
@@ -6049,11 +6532,18 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     } else if (affectedLine != null) {
       _foldRanges.remove(affectedLine);
       _foldedLineCacheDirty = true;
+      if (lineWrap) {
+        _lineOffsetCache.clear();
+        _caretInfoCache.clear();
+        _cachedCaretOffset = -1;
+      }
 
       final newLineWidth = _getLineWidth(affectedLine);
       final currentContentWidth =
           size.width - _gutterWidth - (innerPadding?.horizontal ?? 0);
-      if (newLineWidth > currentContentWidth || newLineWidth > _longLineWidth) {
+      if (lineWrap ||
+          newLineWidth > currentContentWidth ||
+          newLineWidth > _longLineWidth) {
         _longLineWidth = newLineWidth;
         markNeedsLayout();
       } else {
@@ -6165,7 +6655,11 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     if (focusNode.hasFocus &&
         !_isFoldToggleInProgress &&
         _lastProcessedText != newText) {
-      _ensureCaretVisible();
+      if (lineWrap) {
+        _scheduleCaretSyncAfterLayout();
+      } else {
+        _ensureCaretVisible();
+      }
     }
 
     if (_lastProcessedText == newText) return;
@@ -6174,7 +6668,6 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
   }
 
   void _rebuildLayoutMap() {
-    _layoutMap.clear();
     final lineCount = controller.lineCount;
     final Set<int> foldedLines = {};
     for (final f in controller.foldings.values) {
@@ -6186,14 +6679,11 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
       }
     }
 
-    for (int i = 0; i < lineCount; i++) {
-      final isFolded = foldedLines.contains(i);
-      _layoutMap.pushLine(
-        lenChars: BigInt.from(controller.getLineText(i).length),
-        height: _lineHeight,
-        isFolded: isFolded,
-      );
-    }
+    _layoutMap.rebuild(
+      lineCount: controller.rope.lineCount,
+      height: _lineHeight,
+      foldedLines: foldedLines,
+    );
   }
 
   void _updateLayoutMapLine(int line) {
@@ -6205,8 +6695,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
           f != null && f.isFolded && line > f.startIndex && line <= f.endIndex,
     );
     _layoutMap.updateLine(
-      lineIdx: BigInt.from(line),
-      lenChars: BigInt.from(controller.getLineText(line).length),
+      lineIdx: line,
       height: _lineHeight,
       isFolded: isFolded,
     );
@@ -6339,8 +6828,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
   }
 
   FoldRange? _getOrComputeFoldRange(int lineIndex) {
-    // 宿主注入的范围优先级最高（`#region` 这类标记所在的整行往往既没有括号
-    // 也不以 `:` 结尾，内置算法根本认不出来）。
+    // 宿主注入的范围优先级最高。
     final custom = controller.customFoldRanges;
     if (custom != null) {
       final injected = custom[lineIndex];
@@ -6349,7 +6837,6 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
         return injected;
       }
     }
-
     if (_foldRangesNeedsClear) {
       _invalidateFoldRanges();
       _foldRangesNeedsClear = false;
@@ -6521,6 +7008,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
   }
 
   void _scrollToLine(int line) {
+    if (!attached || !vscrollController.hasClients) return;
     if (line < 0 || line >= controller.lineCount) return;
 
     for (final fold in _foldRanges.values.where((f) => f != null)) {
@@ -6561,6 +7049,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
           curve: Curves.easeInOut,
         )
         .then((_) {
+          if (!attached) return;
           _highlightedLine = line;
           lineHighlightController.forward(from: 0.0);
         });
@@ -6613,7 +7102,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
       targetOffset: pos,
     );
 
-    final result = match == -1 ? null : match;
+    final result = (match == -1 ? null : match)?.toInt();
 
     _bracketCache[pos] = result;
     return result;
@@ -6904,6 +7393,17 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
           final lastBox = boxes.last;
           caretX = lastBox.right;
           caretYInLine = _rowTopForBox(lastBox);
+          if (clampedCol < lineText.length) {
+            final nextBoxes = para.getBoxesForRange(
+              clampedCol,
+              min(clampedCol + 1, lineText.length),
+            );
+            if (nextBoxes.isNotEmpty &&
+                nextBoxes.first.top > lastBox.top + 0.1) {
+              caretX = nextBoxes.first.left;
+              caretYInLine = _rowTopForBox(nextBoxes.first);
+            }
+          }
         } else {
           final fallback = para.getBoxesForRange(0, 1);
           if (fallback.isNotEmpty) {
@@ -6927,6 +7427,201 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     );
     _caretInfoCache[cursorOffset] = result;
     return result;
+  }
+
+  ui.Paragraph _wrappedParagraphForLine(int lineIndex) {
+    final lineText = controller.getLineText(lineIndex);
+    final cached = _paragraphCache[lineIndex];
+    if (cached != null && _lineTextCache[lineIndex] == lineText) {
+      return cached;
+    }
+    final paragraph = _buildHighlightedParagraph(
+      lineIndex,
+      lineText,
+      width: _wrapWidth,
+      allowSynchronousHighlight: true,
+    );
+    _paragraphCache[lineIndex] = paragraph;
+    _lineTextCache[lineIndex] = lineText;
+    _cacheWrappedLineHeight(lineIndex, paragraph.height);
+    return paragraph;
+  }
+
+  int _scalarOffsetAtParagraphPosition(
+    String lineText,
+    ui.TextPosition position,
+  ) {
+    final utf16Offset = position.offset.clamp(0, lineText.length);
+    return CodeForgeController.utf16ToScalarOffset(lineText, utf16Offset);
+  }
+
+  List<double> _wrappedRowTops(ui.Paragraph paragraph, String lineText) {
+    final tops = <double>[];
+    for (var offset = 0; offset < lineText.length; offset++) {
+      final boxes = paragraph.getBoxesForRange(offset, offset + 1);
+      for (final box in boxes) {
+        if (tops.every((top) => (top - box.top).abs() > 0.1)) {
+          tops.add(box.top);
+        }
+      }
+    }
+    if (tops.isEmpty) return [0.0];
+    tops.sort();
+    return tops;
+  }
+
+  int _wrappedRowIndex(
+    ui.Paragraph paragraph,
+    String lineText,
+    int utf16Column,
+  ) {
+    if (lineText.isEmpty) return 0;
+    final clampedColumn = utf16Column.clamp(0, lineText.length);
+    final probeStart = clampedColumn == lineText.length
+        ? max(0, clampedColumn - 1)
+        : clampedColumn;
+    final boxes = paragraph.getBoxesForRange(
+      probeStart,
+      min(probeStart + 1, lineText.length),
+    );
+    if (boxes.isEmpty) return 0;
+    final tops = _wrappedRowTops(paragraph, lineText);
+    var closest = 0;
+    var distance = double.infinity;
+    for (var i = 0; i < tops.length; i++) {
+      final nextDistance = (tops[i] - boxes.first.top).abs();
+      if (nextDistance < distance) {
+        distance = nextDistance;
+        closest = i;
+      }
+    }
+    return closest;
+  }
+
+  void _setWrappedSelection(int lineIndex, int column, bool isShiftPressed) {
+    final lineStart = controller.getLineStartOffset(lineIndex);
+    final newOffset = (lineStart + column).clamp(0, controller.length);
+    final selection = controller.selection;
+    controller.setSelectionSilently(
+      isShiftPressed
+          ? TextSelection(
+              baseOffset: selection.baseOffset,
+              extentOffset: newOffset,
+            )
+          : TextSelection.collapsed(offset: newOffset),
+    );
+  }
+
+  void moveVerticallyInWrappedText({
+    required bool down,
+    bool isShiftPressed = false,
+  }) {
+    if (!lineWrap || controller.lineCount == 0) {
+      if (down) {
+        controller.pressDownArrowKey(isShiftPressed: isShiftPressed);
+      } else {
+        controller.pressUpArrowKey(isShiftPressed: isShiftPressed);
+      }
+      return;
+    }
+
+    final selection = controller.selection;
+    final currentLine = controller.getLineAtOffset(selection.extentOffset);
+    final lineText = controller.getLineText(currentLine);
+    final paragraph = _wrappedParagraphForLine(currentLine);
+    final caret = _getCaretInfo();
+    final utf16Column = CodeForgeController.scalarToStringIndex(
+      lineText,
+      selection.extentOffset - controller.getLineStartOffset(currentLine),
+    );
+    final row = _wrappedRowIndex(paragraph, lineText, utf16Column);
+    final rowTops = _wrappedRowTops(paragraph, lineText);
+    final targetRow = row + (down ? 1 : -1);
+
+    if (targetRow >= 0 && targetRow < rowTops.length) {
+      final position = paragraph.getPositionForOffset(
+        Offset(caret.offset.dx, rowTops[targetRow] + _lineHeight / 2),
+      );
+      _setWrappedSelection(
+        currentLine,
+        _scalarOffsetAtParagraphPosition(lineText, position),
+        isShiftPressed,
+      );
+      return;
+    }
+
+    final targetLine = currentLine + (down ? 1 : -1);
+    if (targetLine < 0 || targetLine >= controller.lineCount) {
+      _setWrappedSelection(
+        currentLine,
+        down
+            ? CodeForgeController.utf16ToScalarOffset(lineText, lineText.length)
+            : 0,
+        isShiftPressed,
+      );
+      return;
+    }
+
+    final targetText = controller.getLineText(targetLine);
+    final targetParagraph = _wrappedParagraphForLine(targetLine);
+    final targetRows = _wrappedRowTops(targetParagraph, targetText);
+    final targetVisualRow = down ? 0 : targetRows.length - 1;
+    final targetPosition = targetParagraph.getPositionForOffset(
+      Offset(caret.offset.dx, targetRows[targetVisualRow] + _lineHeight / 2),
+    );
+    _setWrappedSelection(
+      targetLine,
+      _scalarOffsetAtParagraphPosition(targetText, targetPosition),
+      isShiftPressed,
+    );
+  }
+
+  void moveToWrappedLineStart({bool isShiftPressed = false}) {
+    if (!lineWrap) {
+      controller.pressHomeKey(isShiftPressed: isShiftPressed);
+      return;
+    }
+    final line = controller.getLineAtOffset(controller.selection.extentOffset);
+    final text = controller.getLineText(line);
+    final paragraph = _wrappedParagraphForLine(line);
+    final utf16Column = CodeForgeController.scalarToStringIndex(
+      text,
+      controller.selection.extentOffset - controller.getLineStartOffset(line),
+    );
+    final row = _wrappedRowIndex(paragraph, text, utf16Column);
+    final rowTops = _wrappedRowTops(paragraph, text);
+    final position = paragraph.getPositionForOffset(
+      Offset(0, rowTops[row] + _lineHeight / 2),
+    );
+    _setWrappedSelection(
+      line,
+      _scalarOffsetAtParagraphPosition(text, position),
+      isShiftPressed,
+    );
+  }
+
+  void moveToWrappedLineEnd({bool isShiftPressed = false}) {
+    if (!lineWrap) {
+      controller.pressEndKey(isShiftPressed: isShiftPressed);
+      return;
+    }
+    final line = controller.getLineAtOffset(controller.selection.extentOffset);
+    final text = controller.getLineText(line);
+    final paragraph = _wrappedParagraphForLine(line);
+    final utf16Column = CodeForgeController.scalarToStringIndex(
+      text,
+      controller.selection.extentOffset - controller.getLineStartOffset(line),
+    );
+    final row = _wrappedRowIndex(paragraph, text, utf16Column);
+    final rowTops = _wrappedRowTops(paragraph, text);
+    final position = paragraph.getPositionForOffset(
+      Offset(_wrapWidth, rowTops[row] + _lineHeight / 2),
+    );
+    _setWrappedSelection(
+      line,
+      _scalarOffsetAtParagraphPosition(text, position),
+      isShiftPressed,
+    );
   }
 
   ({int lineIndex, int columnIndex, Offset offset, double height})
@@ -7020,6 +7715,17 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
           final lastBox = boxes.last;
           caretX = lastBox.right;
           caretYInLine = _rowTopForBox(lastBox);
+          if (clampedCol < lineText.length) {
+            final nextBoxes = para.getBoxesForRange(
+              clampedCol,
+              min(clampedCol + 1, lineText.length),
+            );
+            if (nextBoxes.isNotEmpty &&
+                nextBoxes.first.top > lastBox.top + 0.1) {
+              caretX = nextBoxes.first.left;
+              caretYInLine = _rowTopForBox(nextBoxes.first);
+            }
+          }
         } else {
           final fallback = para.getBoxesForRange(0, 1);
           if (fallback.isNotEmpty) {
@@ -7068,7 +7774,6 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     if (lineCount == 0) return 0;
 
     final tappedLineIndex = _findVisibleLineByYPosition(position.dy);
-
     String lineText;
     if (_lineTextCache.containsKey(tappedLineIndex)) {
       lineText = _lineTextCache[tappedLineIndex]!;
@@ -7163,7 +7868,6 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
 
     final lineStartOffset = controller.getLineStartOffset(tappedLineIndex);
     final absoluteOffset = lineStartOffset + scalarColumn;
-
     return absoluteOffset.clamp(0, controller.length);
   }
 
@@ -7436,7 +8140,6 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
   @override
   void performLayout() {
     final lineCount = controller.lineCount;
-
     if (lineCount != _cachedLineCount) {
       final maxKey = _lineTextCache.keys.isEmpty
           ? 0
@@ -7497,6 +8200,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     final hasActiveFolds = _hasActiveFolds;
     double visibleHeight = 0;
     double maxLineWidth = _longLineWidth;
+    var wrappedHeightsRecomputed = false;
 
     if (lineWrap) {
       final viewportWidth = constraints.maxWidth.isFinite
@@ -7528,16 +8232,10 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
       }
 
       if (hasActiveFolds) {
-        final foldedCount = _countFoldedLinesBefore(lineCount);
-        final visibleLineCount = (lineCount - foldedCount).clamp(0, lineCount);
-
-        if (lineCount > kExactWrappedHeightThreshold) {
-          visibleHeight = _estimateWrappedHeight(visibleLineCount);
-        } else {
-          for (int i = 0; i < lineCount; i++) {
-            if (_isLineFolded(i)) continue;
-            visibleHeight += _getWrappedLineHeight(i);
-          }
+        wrappedHeightsRecomputed = true;
+        for (int i = 0; i < lineCount; i++) {
+          if (_isLineFolded(i)) continue;
+          visibleHeight += _getWrappedLineHeight(i);
         }
       } else {
         final canReuseExactWrappedHeight =
@@ -7548,10 +8246,8 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
 
         if (canReuseExactWrappedHeight) {
           visibleHeight = _cachedTotalHeight;
-        } else if (lineCount > kExactWrappedHeightThreshold) {
-          visibleHeight = _estimateWrappedHeight(lineCount);
-          _isCachedHeightExact = false;
         } else {
+          wrappedHeightsRecomputed = true;
           for (int i = 0; i < lineCount; i++) {
             visibleHeight += _getWrappedLineHeight(i);
           }
@@ -7596,6 +8292,12 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
           }
         }
       }
+    }
+
+    if (wrappedHeightsRecomputed) {
+      _lineOffsetCache.clear();
+      _caretInfoCache.clear();
+      _cachedCaretOffset = -1;
     }
 
     _longLineWidth = maxLineWidth;
@@ -7651,51 +8353,8 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     return height;
   }
 
-  double _estimateWrappedHeight(int visibleLineCount) {
-    if (visibleLineCount <= 0) return 0.0;
-
-    final sampleCount = visibleLineCount < kWrappedHeightSampleSize
-        ? visibleLineCount
-        : kWrappedHeightSampleSize;
-
-    if (sampleCount <= 0) {
-      return visibleLineCount * _lineHeight;
-    }
-
-    final step = (visibleLineCount / sampleCount).ceil().clamp(
-      1,
-      visibleLineCount,
-    );
-    double sampledHeight = 0.0;
-    int measured = 0;
-
-    for (
-      int i = 0;
-      i < controller.lineCount && measured < sampleCount;
-      i += step
-    ) {
-      if (_hasActiveFolds && _isLineFolded(i)) continue;
-      sampledHeight += _getWrappedLineHeight(i);
-      measured++;
-    }
-
-    if (measured == 0) {
-      return visibleLineCount * _lineHeight;
-    }
-
-    final averageHeight = sampledHeight / measured;
-    if (!_wrappedHeightEstimateFromSamples ||
-        _wrappedHeightIndexLineCount != controller.lineCount) {
-      _ensureWrappedHeightIndex(estimate: averageHeight);
-      _wrappedHeightEstimateFromSamples = true;
-    }
-    return _wrappedContentHeight();
-  }
-
   double _rowTopForBox(ui.TextBox box) {
-    final center = (box.top + box.bottom) / 2.0;
-    final rowIndex = (center / _lineHeight).floor();
-    return (rowIndex < 0 ? 0 : rowIndex) * _lineHeight;
+    return box.top;
   }
 
   double _getLineYOffset(int targetLine, bool hasActiveFolds) {
@@ -7843,14 +8502,14 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     for (int i = firstVisibleLine; i <= lastVisibleLine; i++) {
       if (hasActiveFolds && _isLineFolded(i)) continue;
       final lineText = _lineTextCache[i] ?? controller.getLineText(i);
-      if (!_syntaxHighlighter.hasCachedLineSpan(i, lineText)) {
+      if (!syntaxHighlighter.hasCachedLineSpan(i, lineText)) {
         needsSyntaxHighlight = true;
         break;
       }
     }
     if (needsSyntaxHighlight) {
       unawaited(
-        _syntaxHighlighter
+        syntaxHighlighter
             .preHighlightLines(
               firstVisibleLine,
               lastVisibleLine,
@@ -7951,6 +8610,8 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     }
 
     double currentY = firstVisibleLineY;
+    final contentWidth =
+        size.width - _gutterWidth - (innerPadding?.horizontal ?? 0);
     for (int i = firstVisibleLine; i <= lastVisibleLine && i < lineCount; i++) {
       if (hasActiveFolds && _isLineFolded(i)) continue;
 
@@ -7961,8 +8622,6 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
       ui.Paragraph paragraph;
       String lineText;
 
-      final contentWidth =
-          size.width - _gutterWidth - (innerPadding?.horizontal ?? 0);
       final paragraphWidth = lineWrap
           ? _wrapWidth
           : (isRTL ? max(contentWidth * 3, 10000.0) : null);
@@ -7977,7 +8636,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
         );
         if (lineWrap) {
           lineHeight = paragraph.height;
-          _lineHeightCache[i] = paragraph.height;
+          _cacheWrappedLineHeight(i, paragraph.height);
         }
       } else {
         if (_lineTextCache.containsKey(i)) {
@@ -8001,7 +8660,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
           }
 
           if (lineWrap) {
-            _lineHeightCache[i] = paragraph.height;
+            _cacheWrappedLineHeight(i, paragraph.height);
             lineHeight = paragraph.height;
             if (isRTL) {
               lineHeight = paragraph.height;
@@ -8125,6 +8784,24 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
         firstVisibleLine,
         lastVisibleLine,
         firstVisibleLineY,
+        hasActiveFolds,
+      );
+    }
+
+    if (_invisibleChars.enabled) {
+      _paintInvisibleChars(
+        canvas,
+        firstVisibleLine,
+        lastVisibleLine,
+        hasActiveFolds,
+      );
+    }
+
+    if (_invisibleChars.softWrapArrow && lineWrap) {
+      _paintWrapArrows(
+        canvas,
+        firstVisibleLine,
+        lastVisibleLine,
         hasActiveFolds,
       );
     }
@@ -8334,7 +9011,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
             } else {
               final zoomFontSize = (textStyle?.fontSize ?? 14) * 1.5;
               final fontFamily = textStyle?.fontFamily;
-              zoomParagraph = _syntaxHighlighter.buildHighlightedParagraph(
+              zoomParagraph = syntaxHighlighter.buildHighlightedParagraph(
                 caretLineIndex,
                 previewText,
                 _paragraphStyle,
@@ -8458,7 +9135,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
 
               if (displayText.isEmpty) displayText = ' ';
 
-              final para = _syntaxHighlighter.buildHighlightedParagraph(
+              final para = syntaxHighlighter.buildHighlightedParagraph(
                 line,
                 displayText,
                 _paragraphStyle,
@@ -8587,33 +9264,11 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
       }
     }
 
-    if (_invisibleChars.enabled) {
-      _paintInvisibleChars(
-        canvas,
-        firstVisibleLine,
-        lastVisibleLine,
-        hasActiveFolds,
-      );
-    }
-
-    if (_invisibleChars.softWrapArrow && lineWrap) {
-      _paintWrapArrows(
-        canvas,
-        firstVisibleLine,
-        lastVisibleLine,
-        hasActiveFolds,
-      );
-    }
-
     canvas.restore();
 
     _updateImeGeometry();
   }
 
-  /// 为可视区内的不可见字符叠加绘制标记。
-  ///
-  /// 文本本身不做任何替换，因此光标位置、选区、命中测试完全不受影响；
-  /// 零宽字符（宽度为 0）也能通过其所在位置画竖线被看见。
   void _paintInvisibleChars(
     Canvas canvas,
     int firstLine,
@@ -8955,7 +9610,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
                   i;
             } on NoSuchMethodError {
               try {
-                final fileUri = Uri.file(filePath!).toString();
+                final fileUri = lspConfig!.toFileUri(filePath!);
                 return (item['edit']['changes'][fileUri][0]['range']['start']['line']
                         as int) ==
                     i;
@@ -9238,9 +9893,9 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
 
     final rustBlocks = guidesComputeViewport(
       rope: controller.rope.core,
-      firstVisible: BigInt.from(firstVisibleLine),
-      lastVisible: BigInt.from(lastVisibleLine),
-      tabSize: BigInt.from(tabSize),
+      firstVisible: firstVisibleLine,
+      lastVisible: lastVisibleLine,
+      tabSize: tabSize,
     );
 
     for (final b in rustBlocks) {
@@ -9708,10 +10363,6 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     canvas.drawPath(path, paint);
   }
 
-  /// 宿主自己的参考高亮（括号配对、当前词出现处）。
-  ///
-  /// 与查找高亮分开画：颜色更淡（这是「参考」不是「命中」），而且不参与查找的
-  /// 清空/滚动逻辑。
   void _drawExtraHighlights(
     Canvas canvas,
     Offset offset,
@@ -11887,7 +12538,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
   void dispose() {
     controller.removeListener(_onControllerChange);
     controller.setScrollCallback(null);
-    _syntaxHighlighter.dispose();
+    syntaxHighlighter.dispose();
     super.dispose();
   }
 

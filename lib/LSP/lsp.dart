@@ -1,10 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:universal_io/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 part 'lsp_socket.dart';
@@ -41,6 +41,10 @@ sealed class LspConfig {
   /// These are sent to the server via workspace/didChangeConfiguration notifications.
   final Map<String, dynamic> workspaceConfiguration;
 
+  /// Disabled by default.
+  /// Enable to print LSP server output in the console.
+  final bool enableDebugLogging;
+
   final StreamController<Map<String, dynamic>> _responseController =
       StreamController.broadcast();
   int _nextId = 1;
@@ -50,6 +54,10 @@ sealed class LspConfig {
   bool _serverSupportsSemanticTokensFull = false;
   final Map<String, dynamic> _initOptions = {};
 
+  /// true if the server supports `textDocument/diagnostics` or `pullDiagnostics`.
+  bool serverSupportsDiagnostics = false;
+
+  /// Flag that indicates whether the LSP server is initialized or not.
   bool isInitialized = false;
 
   /// Stream of responses from the LSP server.
@@ -82,6 +90,7 @@ sealed class LspConfig {
     this.workspaceConfiguration = const {},
     this.disableWarning = false,
     this.disableError = false,
+    this.enableDebugLogging = false,
   }) {
     _initOptions.addAll({
       "highlight": {'enabled': true, 'lsRanges': true},
@@ -120,7 +129,7 @@ sealed class LspConfig {
 
   /// Sends a response to a request from the LSP server.
   /// This is used to reply to server-initiated requests.
-  Future<Map<String, dynamic>> sendResponse(int id, List<dynamic> result);
+  Future<Map<String, dynamic>> sendResponse(Object id, List<dynamic> result);
 
   /// Whether this server should always use full-document didChange sync.
   /// ccls is handled in this mode for semantic highlight compatibility.
@@ -131,7 +140,7 @@ sealed class LspConfig {
   /// This method is used internally by the [CodeForge] widget and calling it directly is not recommended.
   /// It may crash the LSP server if called multiple times.
   Future<void> initialize() async {
-    final workspaceUri = Uri.directory(workspacePath).toString();
+    final workspaceUri = toFileUri(workspacePath, directory: true);
     final response = await sendRequest(
       method: 'initialize',
       params: {
@@ -151,9 +160,11 @@ sealed class LspConfig {
     }
 
     final capabilities = response['result']?['capabilities'];
+    serverSupportsDiagnostics = capabilities?['diagnosticProvider'] != null;
     _serverSupportsSemanticTokensRange = false;
     _serverSupportsSemanticTokensFull = false;
     final semanticTokensProvider = capabilities?['semanticTokensProvider'];
+
     if (semanticTokensProvider != null) {
       final rangeSupport = semanticTokensProvider['range'];
       _serverSupportsSemanticTokensRange =
@@ -257,9 +268,21 @@ sealed class LspConfig {
 
   Map<String, dynamic> _commonParams(String filePath, int line, int character) {
     return {
-      'textDocument': {'uri': Uri.file(filePath).toString()},
+      'textDocument': {'uri': toFileUri(filePath)},
       'position': {'line': line, 'character': character},
     };
+  }
+
+  /// Converts a local path or an already-normalized virtual file URI to an
+  /// LSP file URI. Virtual file URIs are used by browser clients without a
+  /// local filesystem.
+  String toFileUri(String filePath, {bool directory = false}) {
+    final parsed = Uri.tryParse(filePath);
+    if (parsed != null && parsed.scheme == 'file') {
+      return parsed.toString();
+    }
+    return (directory ? Uri.directory(filePath) : Uri.file(filePath))
+        .toString();
   }
 
   /// Opens the document in the LSP server.
@@ -267,15 +290,21 @@ sealed class LspConfig {
   /// This method is used internally by the [CodeForge] widget and calling it directly is not recommended.
   ///
   /// Otherwise, the content will be read from [filePath].
-  Future<void> openDocument(String filePath) async {
+  Future<void> openDocument(String filePath, {String? initialContent}) async {
+    if (kIsWeb && initialContent == null) {
+      throw UnsupportedError(
+        'Opening an LSP document from filePath is not supported on web. '
+        'Provide initialContent or use a URI-backed document.',
+      );
+    }
     final version = (_openDocuments[filePath] ?? 0) + 1;
     _openDocuments[filePath] = version;
-    final String text = await File(filePath).readAsString();
+    final text = initialContent ?? await File(filePath).readAsString();
     await sendNotification(
       method: 'textDocument/didOpen',
       params: {
         'textDocument': {
-          'uri': Uri.file(filePath).toString(),
+          'uri': toFileUri(filePath),
           'languageId': languageId,
           'version': version,
           'text': text,
@@ -315,10 +344,7 @@ sealed class LspConfig {
     await sendNotification(
       method: 'textDocument/didChange',
       params: {
-        'textDocument': {
-          'uri': Uri.file(filePath).toString(),
-          'version': version,
-        },
+        'textDocument': {'uri': toFileUri(filePath), 'version': version},
         'contentChanges': changes,
       },
     );
@@ -331,7 +357,7 @@ sealed class LspConfig {
     await sendNotification(
       method: 'textDocument/didSave',
       params: {
-        'textDocument': {'uri': Uri.file(filePath).toString()},
+        'textDocument': {'uri': toFileUri(filePath)},
         'text': content,
       },
     );
@@ -346,7 +372,7 @@ sealed class LspConfig {
     await sendNotification(
       method: 'textDocument/didClose',
       params: {
-        'textDocument': {'uri': Uri.file(filePath).toString()},
+        'textDocument': {'uri': toFileUri(filePath)},
       },
     );
     _openDocuments.remove(filePath);
@@ -618,7 +644,7 @@ sealed class LspConfig {
     final response = await sendRequest(
       method: "textDocument/colorPresentation",
       params: {
-        'textDocument': {'uri': Uri.file(filePath).toString()},
+        'textDocument': {'uri': toFileUri(filePath)},
         'color': {'red': red, 'blue': blue, 'green': green, 'alpha': alpha},
         'range': range,
       },
@@ -638,7 +664,7 @@ sealed class LspConfig {
     final response = await sendRequest(
       method: "textDocument/documentColor",
       params: {
-        'textDocument': {'uri': Uri.file(filePath).toString()},
+        'textDocument': {'uri': toFileUri(filePath)},
       },
     );
     return response;
@@ -655,7 +681,7 @@ sealed class LspConfig {
     final response = await sendRequest(
       method: "textDocument/foldingRange",
       params: {
-        'textDocument': {'uri': Uri.file(filePath).toString()},
+        'textDocument': {'uri': toFileUri(filePath)},
       },
     );
     return response;
@@ -680,7 +706,7 @@ sealed class LspConfig {
     final response = await sendRequest(
       method: "textDocument/inlayHint",
       params: {
-        'textDocument': {'uri': Uri.file(filePath).toString()},
+        'textDocument': {'uri': toFileUri(filePath)},
         'range': {
           'start': {'line': startLine, 'character': startCharacter},
           'end': {'line': endLine, 'character': endCharacter},
@@ -766,13 +792,36 @@ sealed class LspConfig {
     final response = await sendRequest(
       method: 'textDocument/documentSymbol',
       params: {
-        'textDocument': {'uri': Uri.file(filePath).toString()},
+        'textDocument': {'uri': toFileUri(filePath)},
       },
     );
 
     final result = response['result'];
     if (result is! List) return [];
     return result;
+  }
+
+  /// Requests diagnostics for an entire document.
+  ///
+  /// Supports both FullDocumentDiagnosticReport and
+  /// UnchangedDocumentDiagnosticReport.
+  ///
+  /// Returns the raw diagnostic report.
+  Future<Map<String, dynamic>> getDiagnostics(String filePath) async {
+    final response = await sendRequest(
+      method: 'textDocument/diagnostic',
+      params: {
+        'textDocument': {'uri': toFileUri(filePath)},
+      },
+    );
+
+    final result = response['result'];
+
+    if (result is Map<String, dynamic>) {
+      return result;
+    }
+
+    return {};
   }
 
   /// Searches for symbols across the entire workspace.
@@ -796,7 +845,7 @@ sealed class LspConfig {
     final response = await sendRequest(
       method: 'textDocument/formatting',
       params: {
-        'textDocument': {'uri': Uri.file(filePath).toString()},
+        'textDocument': {'uri': toFileUri(filePath)},
         'options': {'tabSize': 2, 'insertSpaces': true},
       },
     );
@@ -819,7 +868,7 @@ sealed class LspConfig {
     final response = await sendRequest(
       method: 'textDocument/rangeFormatting',
       params: {
-        'textDocument': {'uri': Uri.file(filePath).toString()},
+        'textDocument': {'uri': toFileUri(filePath)},
         'range': {
           'start': {'line': startLine, 'character': startCharacter},
           'end': {'line': endLine, 'character': endCharacter},
@@ -883,7 +932,7 @@ sealed class LspConfig {
     final response = await sendRequest(
       method: 'textDocument/codeAction',
       params: {
-        'textDocument': {'uri': Uri.file(filePath).toString()},
+        'textDocument': {'uri': toFileUri(filePath)},
         'range': {
           'start': {'line': startLine, 'character': startCharacter},
           'end': {'line': endLine, 'character': endCharacter},
@@ -922,7 +971,7 @@ sealed class LspConfig {
     final response = await sendRequest(
       method: 'textDocument/documentLink',
       params: {
-        'textDocument': {'uri': Uri.file(filePath).toString()},
+        'textDocument': {'uri': toFileUri(filePath)},
       },
     );
 
@@ -1039,7 +1088,7 @@ sealed class LspConfig {
     final response = await sendRequest(
       method: 'textDocument/semanticTokens/full',
       params: {
-        'textDocument': {'uri': Uri.file(filePath).toString()},
+        'textDocument': {'uri': toFileUri(filePath)},
       },
     );
 
@@ -1066,7 +1115,7 @@ sealed class LspConfig {
     final response = await sendRequest(
       method: 'textDocument/semanticTokens/range',
       params: {
-        'textDocument': {'uri': Uri.file(filePath).toString()},
+        'textDocument': {'uri': toFileUri(filePath)},
         'range': {
           'start': {'line': startLine, 'character': startCharacter},
           'end': {'line': endLine, 'character': endCharacter},
@@ -1217,7 +1266,8 @@ class CustomIcons {
   static const IconData field = IconData(0x900, fontFamily: 'Field');
 
   /// Loads all custom icon fonts for the code_forge package.
-  /// Call [CustomIcons.loadAllCustomFonts] before using any custom icons.
+  /// Package fonts declared in `pubspec.yaml` are loaded by Flutter. This
+  /// method remains as an async compatibility hook for existing callers.
   static Future<void> loadAllCustomFonts() async {
     final fonts = <String, String>{
       'Method': 'assets/icons/method.ttf',
