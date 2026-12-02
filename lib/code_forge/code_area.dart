@@ -7429,6 +7429,17 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     return result;
   }
 
+  /// 段落缓存上限。长文件从头滚到底会把每一行的 ui.Paragraph 都留在内存里
+  /// （每行几百字节到几 KB），几十万行就是几百 MB。超过上限整体清空：
+  /// 抖动只发生一次，比 OOM 好。
+  static const int _paragraphCacheLimit = 4000;
+
+  void _trimParagraphCacheIfNeeded() {
+    if (_paragraphCache.length <= _paragraphCacheLimit) return;
+    _paragraphCache.clear();
+    _lineTextCache.clear();
+  }
+
   ui.Paragraph _wrappedParagraphForLine(int lineIndex) {
     final lineText = controller.getLineText(lineIndex);
     final cached = _paragraphCache[lineIndex];
@@ -7444,6 +7455,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     _paragraphCache[lineIndex] = paragraph;
     _lineTextCache[lineIndex] = lineText;
     _cacheWrappedLineHeight(lineIndex, paragraph.height);
+    _trimParagraphCacheIfNeeded();
     return paragraph;
   }
 
@@ -8349,6 +8361,7 @@ class _CodeFieldRenderer extends RenderBox implements MouseTrackerAnnotation {
     _cacheWrappedLineHeight(lineIndex, height);
     _paragraphCache[lineIndex] = para;
     _lineTextCache[lineIndex] = lineText;
+    _trimParagraphCacheIfNeeded();
 
     return height;
   }
